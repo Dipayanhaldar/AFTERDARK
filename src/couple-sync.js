@@ -13,6 +13,8 @@ import {
   encodeOtpSignature,
   verifyOtpSignature,
   deriveE2eeFingerprint,
+  deriveSafetyNumber,
+  getOrCreateRoomKeyPair,
   isE2eeCiphertext,
   encryptChatMessage,
   decryptChatMessage,
@@ -20,13 +22,16 @@ import {
   decryptMessageRecord,
   saveSessionE2eeContext,
   loadSessionE2eeContext,
-  setSessionHistoryLocked
+  setSessionHistoryLocked,
+  clearAllRoomE2eeKeys
 } from './e2ee-crypto.js';
 
 export {
   encodeOtpSignature,
   verifyOtpSignature,
   deriveE2eeFingerprint,
+  deriveSafetyNumber,
+  getOrCreateRoomKeyPair,
   isE2eeCiphertext,
   encryptChatMessage,
   decryptChatMessage,
@@ -34,7 +39,8 @@ export {
   decryptMessageRecord,
   saveSessionE2eeContext,
   loadSessionE2eeContext,
-  setSessionHistoryLocked
+  setSessionHistoryLocked,
+  clearAllRoomE2eeKeys
 };
 
 const SHARED_STATE_KEY = 'afterdark_shared_couple_state_v3';
@@ -403,34 +409,83 @@ function getCurrentCachedUser() {
   }
 }
 
+export function clearCreatorRoomCacheOnly() {
+  if (typeof window === 'undefined') return;
+  try {
+    localStorage.removeItem(CREATOR_INVITE_CACHE_KEY);
+    clearAllRoomE2eeKeys();
+    const state = readSharedState();
+    state.invites = [];
+    state.connections = [];
+    state.messages = [];
+    state.photos = [];
+    state.dates = [];
+    writeSharedState(state, { broadcast: true });
+  } catch {
+    // ignore storage errors
+  }
+}
+
 export function clearCreatorSessionCache() {
   if (typeof window === 'undefined') return;
   try {
-    const currentUser = getCurrentCachedUser();
     localStorage.removeItem(CREATOR_SESSION_KEY);
     localStorage.removeItem(CREATOR_USER_CACHE_KEY);
     localStorage.removeItem(CREATOR_INVITE_CACHE_KEY);
-
-    // Clear all E2EE keyring entries in sessionStorage & localStorage so another user never inherits keys
-    const keysToRemove = [];
-    for (let i = 0; i < localStorage.length; i++) {
-      const k = localStorage.key(i);
-      if (k && k.startsWith('afterdark_e2ee_ctx_v1_')) {
-        keysToRemove.push(k);
-      }
-    }
-    for (const k of keysToRemove) {
-      localStorage.removeItem(k);
-    }
+    clearAllRoomE2eeKeys();
     if (typeof sessionStorage !== 'undefined') {
       sessionStorage.clear();
     }
-
-    // Remove the logged-out user's active session state from shared local storage
     localStorage.removeItem(SHARED_STATE_KEY);
   } catch {
     // ignore storage errors
   }
+}
+
+export function subscribeChannelLiveEvents({
+  channelId,
+  token,
+  role = 'creator',
+  apiOrigin = '',
+  onEvent
+}) {
+  if (typeof window === 'undefined' || typeof EventSource === 'undefined' || !channelId || !token) {
+    return () => {};
+  }
+  const base = apiOrigin
+    ? `${String(apiOrigin).trim().replace(/\/+$/, '').replace(/\/api$/i, '')}/api`
+    : isCapacitorNativeOrigin() ||
+      /(^|\.)afterdark-guest-connector\.onrender\.com$/i.test(window.location.hostname)
+    ? `${STABLE_PUBLIC_ORIGIN}/api`
+    : '/api';
+  const params = new URLSearchParams({
+    channelId: String(channelId),
+    token: String(token),
+    role: role === 'guest' ? 'guest' : 'creator'
+  });
+  let es = null;
+  try {
+    es = new EventSource(`${base}/stream?${params.toString()}`);
+    es.onmessage = (evt) => {
+      try {
+        const parsed = JSON.parse(evt.data);
+        if (onEvent) onEvent(parsed);
+      } catch {
+        // ignore ping or malformed frame
+      }
+    };
+  } catch {
+    es = null;
+  }
+  return () => {
+    if (es) {
+      try {
+        es.close();
+      } catch {
+        // ignore
+      }
+    }
+  };
 }
 
 export function isolateCreatorCacheForUser(userData) {
@@ -651,34 +706,9 @@ function executeLocalFallback(path, options = {}, token = '', urlContext = {}) {
       cleanPath === 'login') &&
     method === 'POST'
   ) {
-    const email = String(body.email || 'couple@afterdark.local').trim().toLowerCase();
-    const displayName =
-      String(body.displayName || body.handle || '').trim() ||
-      email.split('@')[0] ||
-      'Hyderabadi Jaan';
-    let user = state.users.find((u) => u.email === email);
-    if (!user) {
-      user = {
-        id: 'usr_' + Math.random().toString(36).slice(2, 10),
-        email,
-        displayName,
-        photoURL: body.photoURL || '',
-        authProvider: cleanPath === 'auth/google' ? 'google' : 'password',
-        sessionToken: 'tok_' + Math.random().toString(36).slice(2, 14)
-      };
-      state.users.push(user);
-      writeSharedState(state);
-    }
-    return {
-      sessionToken: user.sessionToken,
-      user: {
-        id: user.id,
-        email: user.email,
-        displayName: user.displayName,
-        photoURL: user.photoURL || '',
-        authProvider: user.authProvider || 'password'
-      }
-    };
+    throw new Error(
+      '🔒 Security Shield: Authentication requires a live verified server connection. Offline or unverified sign-in is disabled.'
+    );
   }
 
   if (cleanPath === 'me' && method === 'GET') {
@@ -1143,7 +1173,7 @@ function executeLocalFallback(path, options = {}, token = '', urlContext = {}) {
   return { ok: true };
 }
 
-export function resolveActiveE2eeKeyContext(inviteToken = '', connectionId = '') {
+export function resolveActiveE2eeKeyContext(inviteToken = '', connectionId = '', role = 'creator') {
   const fromConnScope = connectionId ? loadSessionE2eeContext(connectionId) : null;
   const fromInviteScope = inviteToken ? loadSessionE2eeContext(inviteToken) : null;
   const fromDefaultScope = loadSessionE2eeContext('default');
@@ -1206,13 +1236,28 @@ export function resolveActiveE2eeKeyContext(inviteToken = '', connectionId = '')
     }
   }
 
+  const cleanRole = role === 'guest' ? 'guest' : 'creator';
+  const baseScope = activeCtx?.channelId || connectionId || inviteToken || 'default';
+  const resolvedPeerPub =
+    cleanRole === 'guest'
+      ? activeCtx?.creatorPublicKeyJwk || activeCtx?.peerPublicKeyJwk || null
+      : activeCtx?.guestPublicKeyJwk || activeCtx?.peerPublicKeyJwk || null;
+
   return {
     verificationCode,
     customPassphrase,
     locked: false,
+    channelId: activeCtx?.channelId || '',
+    peerPublicKeyJwk: resolvedPeerPub,
+    creatorPublicKeyJwk: activeCtx?.creatorPublicKeyJwk || null,
+    guestPublicKeyJwk: activeCtx?.guestPublicKeyJwk || null,
+    scopeKey: `${cleanRole}:${baseScope}`,
     keyFingerprint:
       verificationCode.length === 6
-        ? deriveE2eeFingerprint(verificationCode, customPassphrase)
+        ? deriveE2eeFingerprint(verificationCode, customPassphrase, {
+            creatorPublicKeyJwk: activeCtx?.creatorPublicKeyJwk,
+            guestPublicKeyJwk: activeCtx?.guestPublicKeyJwk
+          })
         : 'UNVERIFIED-KEY'
   };
 }
@@ -1230,6 +1275,7 @@ function extractConnectionIdFromPath(cleanPath) {
 
 async function postProcessE2eeResponse(data, cleanPath, urlContext = {}) {
   if (!data || typeof data !== 'object') return data;
+  const isGuestEndpoint = String(cleanPath || '').startsWith('guest/');
   const connId =
     data?.connection?.id ||
     extractConnectionIdFromPath(cleanPath) ||
@@ -1240,15 +1286,26 @@ async function postProcessE2eeResponse(data, cleanPath, urlContext = {}) {
     data?.connection?.inviteToken ||
     urlContext?.token ||
     '';
+  const channelId =
+    data?.channelId ||
+    data?.connection?.channelId ||
+    '';
+  const creatorPub = data?.creatorPublicKeyJwk || data?.connection?.creatorPublicKeyJwk || null;
+  const guestPub = data?.guestPublicKeyJwk || data?.connection?.guestPublicKeyJwk || null;
+  const peerPub = isGuestEndpoint ? creatorPub : guestPub;
 
   const saveOtpIfUnlocked = (scope, otp) => {
-    if (!scope || !otp) return;
+    if (!scope) return;
     const existing = loadSessionE2eeContext(scope);
     if (!existing?.locked) {
       saveSessionE2eeContext(scope, {
-        verificationCode: otp,
+        verificationCode: otp || existing?.verificationCode || '',
         customPassphrase: existing?.customPassphrase || '',
-        locked: false
+        locked: false,
+        channelId: channelId || existing?.channelId || '',
+        peerPublicKeyJwk: peerPub || existing?.peerPublicKeyJwk || null,
+        creatorPublicKeyJwk: creatorPub || existing?.creatorPublicKeyJwk || null,
+        guestPublicKeyJwk: guestPub || existing?.guestPublicKeyJwk || null
       });
     }
   };
@@ -1264,26 +1321,39 @@ async function postProcessE2eeResponse(data, cleanPath, urlContext = {}) {
     saveOtpIfUnlocked('default', data.invite.verificationCode);
   }
 
-  if (data?.connection?.verificationCode) {
-    saveOtpIfUnlocked(data.connection.id, data.connection.verificationCode);
-    saveOtpIfUnlocked(data.connection.inviteToken, data.connection.verificationCode);
-    saveOtpIfUnlocked('default', data.connection.verificationCode);
+  if (data?.connection?.verificationCode || creatorPub || guestPub) {
+    const code = data?.connection?.verificationCode || '';
+    if (connId) saveOtpIfUnlocked(connId, code);
+    if (invToken) saveOtpIfUnlocked(invToken, code);
+    if (channelId) saveOtpIfUnlocked(channelId, code);
+    saveOtpIfUnlocked('default', code);
   }
 
   if (Array.isArray(data?.connections)) {
     for (const c of data.connections) {
       if (c && c.id) {
         mirrorConnectionLocally(c);
-        if (c.verificationCode) {
-          saveOtpIfUnlocked(c.id, c.verificationCode);
-          saveOtpIfUnlocked(c.inviteToken, c.verificationCode);
-          saveOtpIfUnlocked('default', c.verificationCode);
+        const cPeer = isGuestEndpoint ? c.creatorPublicKeyJwk : c.guestPublicKeyJwk;
+        const existing = loadSessionE2eeContext(c.id);
+        if (!existing?.locked) {
+          saveSessionE2eeContext(c.id, {
+            verificationCode: c.verificationCode || existing?.verificationCode || '',
+            customPassphrase: existing?.customPassphrase || '',
+            locked: false,
+            channelId: c.channelId || existing?.channelId || '',
+            peerPublicKeyJwk: cPeer || existing?.peerPublicKeyJwk || null,
+            creatorPublicKeyJwk: c.creatorPublicKeyJwk || existing?.creatorPublicKeyJwk || null,
+            guestPublicKeyJwk: c.guestPublicKeyJwk || existing?.guestPublicKeyJwk || null
+          });
         }
       }
     }
   }
 
-  const keyCtx = resolveActiveE2eeKeyContext(invToken, connId);
+  const role = isGuestEndpoint ? 'guest' : 'creator';
+  const keyCtx = resolveActiveE2eeKeyContext(invToken, connId, role);
+  if (channelId && !keyCtx.channelId) keyCtx.channelId = channelId;
+  if (peerPub) keyCtx.peerPublicKeyJwk = peerPub;
 
   if (Array.isArray(data.messages)) {
     data.messages = await Promise.all(
@@ -1309,6 +1379,35 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
   const method = (options.method || 'GET').toUpperCase();
   const connId = extractConnectionIdFromPath(cleanPath);
   const requestOptions = { ...options };
+
+  // TRUE ZERO-KNOWLEDGE CLIENT-SIDE ENCRYPTION before sending any chat message over the wire!
+  if (method === 'POST' && /(^|\/)connections\/[^/]+\/messages$/.test(cleanPath) && typeof requestOptions.body === 'string') {
+    try {
+      const parsedBody = JSON.parse(requestOptions.body);
+      const rawText = String(parsedBody.body || parsedBody.text || '').trim();
+      if (rawText && !isE2eeCiphertext(rawText)) {
+        const senderRole = cleanPath.startsWith('guest/') ? 'guest' : 'creator';
+        const keyCtx = resolveActiveE2eeKeyContext(urlContext?.token || '', connId, senderRole);
+        if (keyCtx?.verificationCode && keyCtx.verificationCode.length === 6 && !keyCtx.locked) {
+          const ciphertext = await encryptChatMessage(rawText, {
+            ...keyCtx,
+            senderRole
+          });
+          parsedBody.body = ciphertext;
+          parsedBody.text = ciphertext;
+          parsedBody.e2eeCiphertext = ciphertext;
+          parsedBody.e2ee = true;
+          parsedBody.e2eeAlg = ciphertext.startsWith('AD_E2EE_V2:ecdh:')
+            ? 'ECDH-P256-HKDF-SHA256-AES-256-GCM'
+            : 'HKDF-SHA256-AES-256-GCM';
+          parsedBody.keyFingerprint = keyCtx.keyFingerprint || deriveE2eeFingerprint(keyCtx.verificationCode, keyCtx.customPassphrase);
+          requestOptions.body = JSON.stringify(parsedBody);
+        }
+      }
+    } catch {
+      // keep original body if JSON parse fails
+    }
+  }
 
   const priorityLane = classifyEndpointPriority(cleanPath, method);
   const headers = { ...(requestOptions.headers || {}) };
@@ -1384,14 +1483,6 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
   if (isRenderStaticHost || isCapacitorNative) {
     addCandidateBase(`${STABLE_PUBLIC_ORIGIN}/api`);
   }
-  if (
-    typeof window !== 'undefined' &&
-    window.location.origin !== STABLE_PUBLIC_ORIGIN &&
-    !isRenderStaticHost &&
-    !isCapacitorNative
-  ) {
-    addCandidateBase(`${STABLE_PUBLIC_ORIGIN}/api`);
-  }
 
   let lastHttpError = null;
   let lastStatus = 0;
@@ -1422,24 +1513,6 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
           }
           if (data?.inviteToken && data?.verificationCode) {
             mirrorInviteLocally(data);
-            // If invite was created on a non-Vercel origin, also mirror to STABLE_PUBLIC_ORIGIN in background
-            if (base === '/api' && getPublicOrigin() !== STABLE_PUBLIC_ORIGIN) {
-              fetch(`${STABLE_PUBLIC_ORIGIN}/api/invites/sync`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({
-                  inviteToken: data.inviteToken,
-                  verificationCode: data.verificationCode,
-                  creatorDisplayName: data.creatorDisplayName,
-                  recipientHint: data.recipientHint,
-                  creatorCustomName: data.creatorCustomName,
-                  partnerCustomName: data.partnerCustomName,
-                  themeId: data.themeId,
-                  emblemStyle: data.emblemStyle,
-                  expiresAt: data.expiresAt
-                })
-              }).catch(() => {});
-            }
           }
           if (data?.connection && (data?.guestSessionToken || data?.paired)) {
             mirrorConnectionLocally(data.connection, data.guestSessionToken || '');
@@ -1461,15 +1534,17 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
         }
         lastStatus = response.status;
         lastHttpError = new Error(data.error || 'Request failed');
+        lastHttpError.status = response.status;
+        if (response.status === 410 || data?.revoked) {
+          lastHttpError.revoked = true;
+        }
         if (data?.requiresFlirtyChallenge) {
           lastHttpError.requiresFlirtyChallenge = true;
           triggerFlirtyBotChallenge(data.error || 'Quick Flirty Human Verification required ♥');
         }
-        // If the primary /api server authoritatively returned a non-404 error (and didn't say "No active host session"),
-        // stop here rather than querying an unrelated secondary origin.
         const errMsg = String(data?.error || '');
         const isMissingHostSession = errMsg.includes('No active host session');
-        if (base === '/api' && !isMissingHostSession && [400, 401, 403, 409, 410, 429].includes(response.status)) {
+        if (base === '/api' && !isMissingHostSession && [400, 401, 403, 404, 409, 410, 429].includes(response.status)) {
           break;
         }
       }
@@ -1478,15 +1553,20 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
     }
   }
 
-  const isReadOrSessionCheck =
-    method === 'GET' ||
-    cleanPath === 'me' ||
-    cleanPath === 'invites/current' ||
-    cleanPath === 'connections';
-
-  // If the server explicitly returned a 400, 401, 403, 409, 410, or 429 validation/security error on a write/action route, throw it!
-  if (lastHttpError && [400, 401, 403, 409, 410, 429].includes(lastStatus) && !isReadOrSessionCheck) {
+  // ALWAYS throw authoritative security, auth, and revocation errors (never mask them with stale localStorage!)
+  if (lastHttpError && [400, 401, 403, 409, 410, 429].includes(lastStatus)) {
     throw lastHttpError;
+  }
+
+  // Never silently fake message delivery or auth mutations into local-only storage when server failed!
+  if (
+    method === 'POST' &&
+    (cleanPath.startsWith('auth/') ||
+      cleanPath === 'login' ||
+      cleanPath === 'register' ||
+      /(^|\/)connections\/[^/]+\/messages$/.test(cleanPath))
+  ) {
+    throw lastHttpError || new Error('Could not reach AFTERDARK server. Please check your connection and try again.');
   }
 
   const fallbackData = executeLocalFallback(path, requestOptions, token, urlContext);
@@ -1509,6 +1589,7 @@ export async function verifyGuestSixDigitOtp({
   creatorDeviceId = '',
   creatorIp = '',
   allowSameDeviceTest = false,
+  guestPublicKeyJwk = null,
   urlContext = {}
 } = {}) {
   const normalizedCode = String(verificationCode || '')
@@ -1546,6 +1627,7 @@ export async function verifyGuestSixDigitOtp({
     creatorDeviceId: String(creatorDeviceId || urlContext?.cdev || '').trim(),
     creatorIp: String(creatorIp || urlContext?.cip || '').trim(),
     allowSameDeviceTest: effectiveAllowSameDevice,
+    guestPublicKeyJwk: guestPublicKeyJwk || null,
     deviceId: getClientDeviceId(),
     ageConfirmed: true,
     adult: true
@@ -1585,15 +1667,23 @@ export async function verifyGuestSixDigitOtp({
   }
 
   const resolvedToken = data?.connection?.inviteToken || targetToken;
-  saveSessionE2eeContext(resolvedToken, {
+  const e2eeSeed = {
     verificationCode: normalizedCode,
+    channelId: data?.channelId || data?.connection?.channelId || '',
+    creatorPublicKeyJwk: data?.connection?.creatorPublicKeyJwk || null,
+    guestPublicKeyJwk: guestPublicKeyJwk || data?.connection?.guestPublicKeyJwk || null,
+    peerPublicKeyJwk: data?.connection?.creatorPublicKeyJwk || null,
     locked: false
-  });
+  };
+  saveSessionE2eeContext(resolvedToken, e2eeSeed);
+  if (data?.connection?.id) {
+    saveSessionE2eeContext(data.connection.id, e2eeSeed);
+  }
+  if (data?.channelId || data?.connection?.channelId) {
+    saveSessionE2eeContext(data.channelId || data.connection.channelId, e2eeSeed);
+  }
   if (targetToken && targetToken !== resolvedToken) {
-    saveSessionE2eeContext(targetToken, {
-      verificationCode: normalizedCode,
-      locked: false
-    });
+    saveSessionE2eeContext(targetToken, e2eeSeed);
   }
 
   return data;

@@ -2358,3 +2358,277 @@ a {
     border-radius: 12px;
   }
 }
+
+/* ============================================================================
+ * CLEAN DECLUTTERED CHAT HEADER, EXTRAS SHEET & E2EE SAFETY NUMBER MODAL
+ * ============================================================================ */
+.ad-chat-header-clean {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 14px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  flex-wrap: wrap;
+}
+
+.ad-chat-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.ad-chat-title-group h2 {
+  margin: 0;
+  font-size: 1.2rem;
+  line-height: 1.2;
+}
+
+.ad-chat-live-meta {
+  font-size: 0.74rem;
+  color: #82ffcb;
+  letter-spacing: 0.02em;
+  font-weight: 600;
+}
+
+.ad-chat-compact-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ad-e2ee-shield-btn {
+  border-color: rgba(69, 224, 168, 0.45) !important;
+  background: rgba(69, 224, 168, 0.12) !important;
+  color: #a7f3d0 !important;
+  font-weight: 700;
+}
+
+.ad-e2ee-shield-btn:hover {
+  background: rgba(69, 224, 168, 0.22) !important;
+}
+
+.ad-extras-menu {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+  gap: 8px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border-radius: 14px;
+  background: rgba(15, 7, 24, 0.88);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.ad-extras-item {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 6px;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #f8e9f2;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ad-extras-item:hover,
+.ad-extras-item.active {
+  background: rgba(255, 79, 154, 0.18);
+  border-color: rgba(255, 130, 190, 0.45);
+}
+
+.ad-link-toggle {
+  background: none;
+  border: none;
+  padding: 4px 0;
+  color: rgba(244, 212, 232, 0.78);
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.ad-link-toggle:hover {
+  color: #fff;
+}
+
+/* E2EE Safety Number Verification Modal */
+.ad-safety-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 120;
+  background: rgba(7, 3, 12, 0.78);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+}
+
+.ad-safety-modal {
+  width: min(480px, 100%);
+  max-height: 90vh;
+  overflow-y: auto;
+  padding: 22px;
+  border-radius: 20px;
+  background: linear-gradient(160deg, #1b0d26, #11071a);
+  border: 1px solid rgba(69, 224, 168, 0.35);
+  box-shadow: 0 24px 64px rgba(0, 0, 0, 0.65);
+}
+
+.ad-safety-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 10px;
+}
+
+.ad-safety-head h3 {
+  margin: 0;
+  font-size: 1.15rem;
+}
+
+.ad-safety-meta-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.ad-safety-meta-box {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: rgba(255, 255, 255, 0.04);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.ad-safety-meta-box small {
+  display: block;
+  font-size: 0.7rem;
+  color: var(--ad-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  margin-bottom: 4px;
+}
+
+.ad-safety-meta-box strong {
+  font-size: 0.84rem;
+  color: #fff;
+}
+
+.ad-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.04em;
+}
+
+.ad-safety-number-card {
+  padding: 14px;
+  border-radius: 14px;
+  background: rgba(69, 224, 168, 0.07);
+  border: 1px solid rgba(69, 224, 168, 0.25);
+  margin-bottom: 16px;
+}
+
+.ad-safety-number-card small {
+  display: block;
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  color: #82ffcb;
+  margin-bottom: 8px;
+}
+
+.ad-safety-digits {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 1.02rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  line-height: 1.7;
+  color: #ffffff;
+  word-break: break-word;
+}
+
+.ad-safety-pass-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 0.8rem;
+  color: var(--ad-muted);
+}
+
+.ad-safety-pass-row {
+  display: flex;
+  gap: 8px;
+}
+
+.ad-safety-pass-row input {
+  flex: 1;
+  min-width: 0;
+  background: rgba(8, 3, 18, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  border-radius: 10px;
+  padding: 10px 12px;
+  color: #ffffff;
+  font-size: 0.85rem;
+}
+
+.ad-safety-pass-row input:focus {
+  outline: none;
+  border-color: rgba(130, 255, 203, 0.55);
+}
+
+.ad-safety-notice {
+  margin: 8px 0 0;
+  font-size: 0.78rem;
+  color: #82ffcb;
+}
+
+@media (max-width: 520px) {
+  .ad-safety-meta-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .ad-extras-menu {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+
+.ad-hero-specs {
+  margin-top: 28px;
+  border-top: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+}
+
+.ad-hero-spec-row {
+  padding: 16px 0;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.ad-hero-spec-row strong {
+  font-size: 0.9rem;
+  font-weight: 600;
+  color: var(--ad-text);
+  letter-spacing: 0.01em;
+}
+
+.ad-hero-spec-row span {
+  font-size: 0.82rem;
+  line-height: 1.5;
+  color: var(--ad-muted);
+}
+
+

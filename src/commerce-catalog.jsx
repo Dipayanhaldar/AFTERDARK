@@ -158,20 +158,20 @@ export function IncomingMessageToast({
       className="ad-incoming-toast-card ad-apk-heads-up-toast"
       style={{
         position: 'fixed',
-        top: 'calc(env(safe-area-inset-top, 0px) + 16px)',
-        right: '16px',
-        zIndex: 10000,
-        maxWidth: '390px',
-        width: 'calc(100vw - 32px)',
+        bottom: 'calc(env(safe-area-inset-bottom, 0px) + 20px)',
+        right: '20px',
+        zIndex: 9000,
+        maxWidth: '360px',
+        width: 'calc(100vw - 40px)',
         background: 'linear-gradient(135deg, #2b0938 0%, #150720 100%)',
-        border: '1.5px solid #ff4f9a',
-        borderRadius: '18px',
-        padding: '13px 15px',
-        boxShadow: '0 20px 46px rgba(255, 79, 154, 0.4)',
+        border: '1px solid rgba(255, 79, 154, 0.55)',
+        borderRadius: '16px',
+        padding: '12px 14px',
+        boxShadow: '0 16px 36px rgba(10, 4, 20, 0.55)',
         color: '#ffffff',
         display: 'flex',
         flexDirection: 'column',
-        gap: '8px'
+        gap: '6px'
       }}
     >
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
@@ -396,45 +396,14 @@ export async function detectUserLiveCityAndAddress() {
   let fallbackCity = 'Hyderabad';
   let fallbackArea = '';
   try {
-    const ipRes = await fetch('https://ipapi.co/json/');
-    if (ipRes.ok) {
-      const ipData = await ipRes.json();
-      const region = String(ipData.region || '').toLowerCase();
-      const city = String(ipData.city || '');
-      if (
-        region.includes('bihar') ||
-        city.toLowerCase().includes('patna') ||
-        city.toLowerCase().includes('gaya') ||
-        city.toLowerCase().includes('muzaffarpur')
-      ) {
-        fallbackCity = 'Patna';
-        fallbackArea = `${city || 'Patna'}, Bihar`;
-      } else if (
-        city.toLowerCase().includes('delhi') ||
-        city.toLowerCase().includes('noida') ||
-        city.toLowerCase().includes('gurgaon')
-      ) {
-        fallbackCity = 'Delhi';
-        fallbackArea = `${city}, NCR`;
-      } else if (city.toLowerCase().includes('mumbai') || city.toLowerCase().includes('thane')) {
-        fallbackCity = 'Mumbai';
-        fallbackArea = `${city}, Maharashtra`;
-      } else if (
-        city.toLowerCase().includes('bengaluru') ||
-        city.toLowerCase().includes('bangalore')
-      ) {
-        fallbackCity = 'Bengaluru';
-        fallbackArea = `${city}, Karnataka`;
-      } else if (city.toLowerCase().includes('kolkata') || city.toLowerCase().includes('howrah')) {
-        fallbackCity = 'Kolkata';
-        fallbackArea = `${city}, West Bengal`;
-      } else if (city) {
-        fallbackCity = CITY_PROFILES[city] ? city : 'Hyderabad';
-        fallbackArea = `${city}${ipData.region ? `, ${ipData.region}` : ''}`;
+    if (typeof window !== 'undefined') {
+      const savedCity = localStorage.getItem('afterdark_user_city_v1');
+      if (savedCity && CITY_PROFILES[savedCity]) {
+        fallbackCity = savedCity;
       }
     }
   } catch {
-    // Ignore IP lookup blocked
+    // Ignore storage lookup errors
   }
 
   if (typeof navigator !== 'undefined' && 'geolocation' in navigator) {

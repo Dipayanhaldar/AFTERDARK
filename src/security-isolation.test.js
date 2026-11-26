@@ -485,5 +485,179 @@ describe('Account Isolation & Anti-Hijack Security Suite', () => {
     assert.equal(connListB.body.connections.length, 1);
     assert.equal(connListB.body.connections[0].peerDisplayName, 'Meera');
   });
+
+  it('10. Rejects missing or forged Firebase ID tokens on POST /api/auth/google with 401 (prevents anyone logging into anyone)', async () => {
+    const missingTokenRes = await invokeApi('POST', '/api/auth/google', {
+      body: {
+        email: userAEmail,
+        displayName: 'Imposter'
+      }
+    });
+    assert.equal(missingTokenRes.status, 401);
+
+    // Forged unsigned/tampered JWT pretending to be userAEmail
+    const fakeHeader = Buffer.from(JSON.stringify({ alg: 'RS256', kid: 'fake_kid' })).toString('base64url');
+    const fakePayload = Buffer.from(
+      JSON.stringify({
+        aud: 'banded-field-nbcxw',
+        iss: 'https://securetoken.google.com/banded-field-nbcxw',
+        sub: 'attacker_uid',
+        email: userAEmail,
+        email_verified: true,
+        exp: Math.floor(Date.now() / 1000) + 3600,
+        iat: Math.floor(Date.now() / 1000)
+      })
+    ).toString('base64url');
+    const forgedJwt = `${fakeHeader}.${fakePayload}.forged_signature_bytes`;
+
+    const forgedRes = await invokeApi('POST', '/api/auth/google', {
+      body: { idToken: forgedJwt, email: userAEmail }
+    });
+    assert.equal(forgedRes.status, 401);
+  });
+
+  it('11. Relays Zero-Knowledge AD_E2EE_V2 ciphertext verbatim between Creator and Guest and exchanges ECDH P-256 public keys', async () => {
+    const { generateEcdhKeyPair, encryptChatMessage, decryptChatMessage } = await import('./e2ee-crypto.js');
+    const creatorKp = await generateEcdhKeyPair();
+    const guestKp = await generateEcdhKeyPair();
+
+    // Creator publishes ECDH public key
+    const creatorKeyRes = await invokeApi('POST', `/api/connections/${connectionIdA}/keys`, {
+      body: { publicKeyJwk: creatorKp.publicKeyJwk },
+      headers: {
+        authorization: `Bearer ${userAToken}`,
+        'x-device-id': `creator_dev_a_${suffix}`
+      }
+    });
+    assert.equal(creatorKeyRes.status, 200);
+    assert.deepEqual(creatorKeyRes.body.creatorPublicKeyJwk, creatorKp.publicKeyJwk);
+
+    // Guest publishes ECDH public key and receives Creator public key
+    const guestKeyRes = await invokeApi('POST', `/api/guest/connections/${connectionIdA}/keys`, {
+      body: { publicKeyJwk: guestKp.publicKeyJwk },
+      headers: {
+        authorization: `Bearer ${guestTokenA}`,
+        'x-device-id': `partner_dev_1_${suffix}`
+      }
+    });
+    assert.equal(guestKeyRes.status, 200);
+    assert.deepEqual(guestKeyRes.body.creatorPublicKeyJwk, creatorKp.publicKeyJwk);
+    assert.deepEqual(guestKeyRes.body.guestPublicKeyJwk, guestKp.publicKeyJwk);
+
+    const channelId = guestKeyRes.body.channelId;
+    const secretText = 'True zero-knowledge delivery from Guest to Creator!';
+    const ciphertext = await encryptChatMessage(secretText, {
+      verificationCode: otpA,
+      channelId,
+      senderRole: 'guest',
+      myPrivateKeyJwk: guestKp.privateKeyJwk,
+      peerPublicKeyJwk: creatorKp.publicKeyJwk
+    });
+
+    // Guest posts ciphertext to server
+    const sendRes = await invokeApi('POST', `/api/guest/connections/${connectionIdA}/messages`, {
+      body: {
+        body: ciphertext,
+        text: ciphertext,
+        e2ee: true,
+        e2eeAlg: 'ECDH-P256-HKDF-SHA256-AES-256-GCM'
+      },
+      headers: {
+        authorization: `Bearer ${guestTokenA}`,
+        'x-device-id': `partner_dev_1_${suffix}`
+      }
+    });
+    assert.equal(sendRes.status, 201);
+    // Server must relay ciphertext verbatim (never decrypt or expose plaintext)
+    assert.equal(sendRes.body.message.body, ciphertext);
+
+    // Creator fetches messages and decrypts locally using Creator private key + Guest public key
+    const creatorMsgs = await invokeApi('GET', `/api/connections/${connectionIdA}/messages`, {
+      headers: {
+        authorization: `Bearer ${userAToken}`,
+        'x-device-id': `creator_dev_a_${suffix}`
+      }
+    });
+    assert.equal(creatorMsgs.status, 200);
+    const relayed = creatorMsgs.body.messages.find((m) => m.body === ciphertext);
+    assert.ok(relayed, 'Creator must receive Guest zero-knowledge ciphertext');
+
+    const decrypted = await decryptChatMessage(relayed.body, {
+      verificationCode: otpA,
+      channelId,
+      senderRole: 'guest',
+      myPrivateKeyJwk: creatorKp.privateKeyJwk,
+      peerPublicKeyJwk: guestKp.publicKeyJwk
+    });
+    assert.equal(decrypted.verified, true);
+    assert.equal(decrypted.plaintext, secretText);
+  });
+
+  it('12. Revoking an invite permanently wipes chat, returns HTTP 410 Gone to Guest, and prevents cold-start rehydration', async () => {
+    // Creator revokes the room
+    const revokeRes = await invokeApi('POST', '/api/invites/revoke', {
+      body: {
+        inviteToken: inviteTokenA,
+        connectionId: connectionIdA
+      },
+      headers: {
+        authorization: `Bearer ${userAToken}`,
+        'x-device-id': `creator_dev_a_${suffix}`
+      }
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal(revokeRes.body.revoked, true);
+
+    // Creator remains signed in (/api/me succeeds) and sees 0 active connections
+    const meAfter = await invokeApi('GET', '/api/me', {
+      headers: { authorization: `Bearer ${userAToken}` }
+    });
+    assert.equal(meAfter.status, 200);
+    assert.equal(meAfter.body.user.id, userAId);
+
+    const connAfter = await invokeApi(
+      'GET',
+      `/api/connections?inviteToken=${encodeURIComponent(inviteTokenA)}&otp=${encodeURIComponent(otpA)}&connId=${encodeURIComponent(connectionIdA)}`,
+      {
+        headers: { authorization: `Bearer ${userAToken}` }
+      }
+    );
+    assert.equal(connAfter.status, 200);
+    assert.deepEqual(connAfter.body.connections, []);
+
+    // Guest trying to fetch /guest/me or messages receives HTTP 410 Gone with revoked: true
+    const guestMeAfter = await invokeApi('GET', '/api/guest/me', {
+      headers: {
+        authorization: `Bearer ${guestTokenA}`,
+        'x-device-id': `partner_dev_1_${suffix}`
+      }
+    });
+    assert.equal(guestMeAfter.status, 410);
+    assert.equal(guestMeAfter.body.revoked, true);
+
+    const guestMsgsAfter = await invokeApi('GET', `/api/guest/connections/${connectionIdA}/messages`, {
+      headers: {
+        authorization: `Bearer ${guestTokenA}`,
+        'x-device-id': `partner_dev_1_${suffix}`
+      }
+    });
+    assert.equal(guestMsgsAfter.status, 410);
+    assert.equal(guestMsgsAfter.body.revoked, true);
+
+    // Guest trying to re-approve the revoked OTP/invite is permanently blocked with 410
+    const reapproveAfter = await invokeApi('POST', `/api/guest/invites/${inviteTokenA}/approve`, {
+      body: {
+        verificationCode: otpA,
+        guestDisplayName: 'Ananya',
+        deviceId: `partner_dev_1_${suffix}`
+      },
+      headers: {
+        'x-device-id': `partner_dev_1_${suffix}`,
+        'x-forwarded-for': '203.0.113.10'
+      }
+    });
+    assert.equal(reapproveAfter.status, 410);
+  });
 });
+
 

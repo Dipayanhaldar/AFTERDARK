@@ -16,7 +16,6 @@ import {
   InChatBrandPromoCard,
   IncomingMessageToast,
   ChatMediaInputActions,
-  FlipkartBrandQuickStrip,
   GoogleSignInButton,
   FlirtyHumanVerificationModal
 } from './commerce-catalog';
@@ -31,20 +30,26 @@ import {
 import {
   purgeStaleServiceWorkers,
   buildPublicInviteLinks,
+  clearCreatorRoomCacheOnly,
   clearCreatorSessionCache,
   enableSingleDevicePartnerTestMode,
   getClientDeviceId,
+  getOrCreateRoomKeyPair,
   isGuestInviteLocation,
   isInternalPreviewOrigin,
   isolateCreatorCacheForUser,
   mirrorInviteLocally,
   resilientApiRequest,
+  saveSessionE2eeContext,
+  subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
 import { signInWithGoogleAccount, signOutGoogleAccount } from './google-auth';
+import { syncRoomToFirestore, revokeRoomInFirestore } from './firebase';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { GuestApp } from './GuestApp';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
+import { E2eeSafetyModal } from './E2eeSafetyModal';
 import './style.css';
 
 purgeStaleServiceWorkers();
@@ -346,6 +351,9 @@ function App() {
 
   // Collapsible drawers inside chat so nothing is clumsy or expanded unnecessarily
   const [activeChatDrawer, setActiveChatDrawer] = useState('none'); // 'none' | 'photos' | 'calendar' | 'rooftop3d' | 'flirt' | 'store' | 'treasure'
+  const [showExtrasMenu, setShowExtrasMenu] = useState(false);
+  const [showSafetyModal, setShowSafetyModal] = useState(false);
+  const [showMoreInviteOptions, setShowMoreInviteOptions] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [activeBrandId, setActiveBrandId] = useState('flipkart_minutes');
   const [userCity, setUserCity] = useState('Hyderabad');
@@ -353,12 +361,12 @@ function App() {
   const [incomingToast, setIncomingToast] = useState(null);
   const [aiInsight, setAiInsight] = useState(null);
   const [elapsedChatMinutes, setElapsedChatMinutes] = useState(0);
-  const [treasurePromptDismissed, setTreasurePromptDismissed] = useState(false);
   const chatStartTimeRef = useRef(Date.now());
   const lastSeenMsgIdRef = useRef(null);
   const initializedMsgStreamRef = useRef(false);
   const seenByPartnerIdsRef = useRef(new Set());
   const lastAnalyzedCountRef = useRef(0);
+  const ecdhPublishedConnRef = useRef('');
 
   useEffect(() => {
     if (!activeConnection) return undefined;
@@ -749,8 +757,13 @@ function App() {
           setAiInsight(analyzeChatContextLocally(nextMessages.slice(-6), '', 'creator'));
         }
       }
-    } catch {
-      // Ignore transient poll errors
+    } catch (err) {
+      if (err?.revoked || err?.status === 410) {
+        clearCreatorRoomCacheOnly();
+        resetAccountWorkspaceState();
+        setTab('invite');
+        setStatusMessage('This private room was revoked and closed.');
+      }
     }
   }
 
@@ -765,6 +778,81 @@ function App() {
       loadConnectionDetails(activeConnection, token);
     }
   }, [activeConnection?.id, activeConnection?.status, token]);
+
+  useEffect(() => {
+    if (!activeConnection || activeConnection.status !== 'active' || !token) return undefined;
+    let cancelled = false;
+    const channelScope =
+      activeConnection.channelId ||
+      activeConnection.inviteToken ||
+      activeConnection.id;
+
+    // Publish creator's ECDH P-256 public key for this room and pull peer key
+    if (ecdhPublishedConnRef.current !== activeConnection.id) {
+      ecdhPublishedConnRef.current = activeConnection.id;
+      (async () => {
+        try {
+          const kp = await getOrCreateRoomKeyPair(`creator:${channelScope}`);
+          if (cancelled || !kp?.publicKeyJwk) return;
+          const res = await resilientApiRequest(
+            `/connections/${activeConnection.id}/keys`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ publicKeyJwk: kp.publicKeyJwk })
+            },
+            token,
+            {
+              token: activeConnection.inviteToken || activeInvite?.inviteToken || '',
+              otp: activeConnection.verificationCode || activeInvite?.verificationCode || ''
+            }
+          );
+          if (cancelled) return;
+          const seed = {
+            verificationCode:
+              activeConnection.verificationCode || activeInvite?.verificationCode || '',
+            channelId: res?.channelId || activeConnection.channelId || '',
+            creatorPublicKeyJwk: res?.creatorPublicKeyJwk || kp.publicKeyJwk,
+            guestPublicKeyJwk: res?.guestPublicKeyJwk || activeConnection.guestPublicKeyJwk || null,
+            peerPublicKeyJwk: res?.guestPublicKeyJwk || activeConnection.guestPublicKeyJwk || null,
+            locked: false
+          };
+          saveSessionE2eeContext(activeConnection.id, seed);
+          if (activeConnection.inviteToken) {
+            saveSessionE2eeContext(activeConnection.inviteToken, seed);
+          }
+          if (seed.channelId) {
+            saveSessionE2eeContext(seed.channelId, seed);
+          }
+        } catch {
+          // Will retry on next connection refresh
+        }
+      })();
+    }
+
+    const unsubscribeSse = subscribeChannelLiveEvents({
+      channelId: activeConnection.channelId || '',
+      token,
+      role: 'creator',
+      onEvent: (evt) => {
+        if (!evt || typeof evt !== 'object') return;
+        if (evt.type === 'revoked') {
+          clearCreatorRoomCacheOnly();
+          resetAccountWorkspaceState();
+          setTab('invite');
+          setStatusMessage('This private room was revoked and closed.');
+          return;
+        }
+        if (evt.type === 'message' || evt.type === 'keys') {
+          loadConnectionDetails(activeConnection, token);
+        }
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      unsubscribeSse();
+    };
+  }, [activeConnection?.id, activeConnection?.channelId, activeConnection?.status, token]);
 
   useEffect(() => {
     if (!token) return undefined;
@@ -808,30 +896,34 @@ function App() {
         );
         const list = connectionData.connections || [];
         const active = list.find((item) => item.status === 'active') || null;
-        const effectiveConn =
-          active ||
-          (connBelongsToUser && activeConnection.status === 'active' ? activeConnection : null);
 
-        if (effectiveConn) {
+        if (active) {
           const justConnected =
             !activeConnection ||
             activeConnection.status !== 'active' ||
-            activeConnection.id !== effectiveConn.id;
-          if (active) {
-            const nextConn =
-              user?.id && !active.creatorId ? { ...active, creatorId: user.id } : active;
-            setActiveConnection((prev) => stabilizeConnectionState(prev, nextConn));
-          }
+            activeConnection.id !== active.id;
+          const nextConn =
+            user?.id && !active.creatorId ? { ...active, creatorId: user.id } : active;
+          setActiveConnection((prev) => stabilizeConnectionState(prev, nextConn));
           if (justConnected) {
             setStatusMessage(
-              `🎉 ${effectiveConn.peerDisplayName} connected to your private 1-on-1 room! Start chatting ♥`
+              `${active.peerDisplayName} joined your encrypted 1-on-1 room.`
             );
             setTab('chat');
           }
-          await loadConnectionDetails(effectiveConn, token);
+          await loadConnectionDetails(nextConn, token);
+        } else if (activeConnection) {
+          // Server explicitly returned no active connections (e.g. room was revoked)
+          setActiveConnection(null);
+          setMessages([]);
+          setPhotos([]);
         }
-      } catch {
-        // Ignore transient poll errors
+      } catch (err) {
+        if (err?.revoked || err?.status === 410) {
+          clearCreatorRoomCacheOnly();
+          resetAccountWorkspaceState();
+          setTab('invite');
+        }
       } finally {
         pollInFlight = false;
       }
@@ -980,9 +1072,39 @@ function App() {
         token
       );
 
+      // Generate creator ECDH P-256 keypair bound to the authoritative room/channel scope
+      if (data?.channelId || data?.inviteToken) {
+        const roomScope = data.channelId || data.inviteToken;
+        const roomKp = await getOrCreateRoomKeyPair(`creator:${roomScope}`).catch(() => null);
+        const pubJwk = roomKp?.publicKeyJwk || null;
+        if (pubJwk) {
+          saveSessionE2eeContext(data.inviteToken, {
+            verificationCode: data.verificationCode,
+            channelId: data.channelId || '',
+            creatorPublicKeyJwk: pubJwk,
+            locked: false
+          });
+          if (data.channelId) {
+            saveSessionE2eeContext(data.channelId, {
+              verificationCode: data.verificationCode,
+              channelId: data.channelId,
+              creatorPublicKeyJwk: pubJwk,
+              locked: false
+            });
+          }
+        }
+        // Best-effort Firestore room mirror for verified Firebase Auth users
+        syncRoomToFirestore({
+          roomId: data.channelId || data.inviteToken,
+          channelId: data.channelId || data.inviteToken,
+          inviteTokenHash: data.inviteToken,
+          creatorPublicKeyFingerprint: data.keyFingerprint || ''
+        }).catch(() => {});
+      }
+
       setActiveInvite(user?.id && !data.creatorId ? { ...data, creatorId: user.id } : data);
       setStatusMessage(
-        `✨ Unique Couple Link, QR Code & OTP (${data.verificationCode}) generated for ${creatorCustomName} ♥ ${partnerCustomName}!`
+        `Private room ready — share the link or 6-digit OTP (${data.verificationCode}) with ${partnerCustomName}.`
       );
     } catch (error) {
       setErrorMessage(error.message);
@@ -995,12 +1117,35 @@ function App() {
   async function handleRevokeInviteAndQr() {
     clearBanners();
     setBusy(true);
+    const targetInviteToken = activeInvite?.inviteToken || activeConnection?.inviteToken || '';
+    const targetConnectionId = activeConnection?.id || '';
+    const targetChannelId = activeConnection?.channelId || activeInvite?.channelId || '';
     try {
-      await resilientApiRequest('/invites/revoke', { method: 'POST' }, token);
-      clearCreatorSessionCache();
+      await resilientApiRequest(
+        '/invites/revoke',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            inviteToken: targetInviteToken,
+            connectionId: targetConnectionId,
+            channelId: targetChannelId
+          })
+        },
+        token
+      );
+      if (targetChannelId || targetInviteToken) {
+        await revokeRoomInFirestore(targetChannelId || targetInviteToken).catch(() => {});
+      }
+      // Clear room/invite/E2EE keys ONLY — keep the Creator signed in!
+      clearCreatorRoomCacheOnly();
+      ecdhPublishedConnRef.current = '';
+      setIncomingToast(null);
+      setActiveChatDrawer('none');
+      setShowExtrasMenu(false);
+      setShowSafetyModal(false);
       resetAccountWorkspaceState();
       setStatusMessage(
-        '🔒 Access revoked and QR code removed! The previous link & OTP are now permanently disabled. You can generate a new one now.'
+        'Access revoked. The room, messages, QR code, and OTP have been permanently disabled.'
       );
       setTab('invite');
     } catch (error) {
@@ -1310,64 +1455,51 @@ function App() {
             <svg
               className="ad-logo-moon-glyph"
               viewBox="0 0 24 24"
-              width="22"
-              height="22"
+              width="20"
+              height="20"
               fill="currentColor"
               aria-hidden="true"
             >
               <path d="M14.8 3.2C9.7 3.2 5.6 7.3 5.6 12.4C5.6 17.5 9.7 21.6 14.8 21.6C16.7 21.6 18.4 21 19.9 20C18.8 20.4 17.7 20.5 16.5 20.4C11.9 20.1 8.3 16.2 8.5 11.5C8.6 7.4 11.7 4 15.6 3.3C15.4 3.2 15.1 3.2 14.8 3.2Z" />
             </svg>
           </span>
-          <div>
-            <p className="ad-brand-title">AFTERDARK</p>
-            <p className="ad-brand-subtitle">
-              Private 1-on-1 Couple &amp; Bestie Room · Instant QR &amp; Passcode ♥
-            </p>
-          </div>
+          <p className="ad-brand-title">AFTERDARK</p>
         </div>
 
         <nav className="ad-nav" aria-label="Creator Workspace Navigation">
-          {user && (
+          {user ? (
             <>
               <button
                 type="button"
                 className={tab === 'invite' ? 'active' : ''}
                 onClick={() => setTab('invite')}
               >
-                1. My Couple Link &amp; QR
+                Invite &amp; QR
               </button>
               <button
                 type="button"
                 className={tab === 'chat' ? 'active' : ''}
                 onClick={() => setTab('chat')}
               >
-                2. Private Couple Chat {activeConnection?.status === 'active' ? '● Live' : ''}
+                Private Chat {activeConnection?.status === 'active' ? '●' : ''}
               </button>
+              <div className="ad-user-chip">
+                <span>{user.displayName}</span>
+                <button type="button" className="ad-signout-mini" onClick={handleLogout}>
+                  Sign Out
+                </button>
+              </div>
             </>
-          )}
-          <button
-            type="button"
-            onClick={() => {
-              enableSingleDevicePartnerTestMode();
-              setShowInlineGuestPortal(true);
-            }}
-            style={{
-              borderColor: 'rgba(255, 179, 107, 0.5)',
-              color: '#fde68a'
-            }}
-          >
-            🔑 Join Partner (Enter 6-Digit OTP)
-          </button>
-          {user && (
-            <div className="ad-user-chip">
-              <span>
-                {user.authProvider === 'google' ? '🛡️ ' : '♥ '}
-                {user.displayName}
-              </span>
-              <button type="button" className="ad-signout-mini" onClick={handleLogout}>
-                Sign Out
-              </button>
-            </div>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                enableSingleDevicePartnerTestMode();
+                setShowInlineGuestPortal(true);
+              }}
+            >
+              Join with 6-Digit OTP
+            </button>
           )}
         </nav>
       </header>
@@ -1398,31 +1530,32 @@ function App() {
       )}
 
       <main className="ad-main">
-        {/* VIEW 1: BEFORE SIGN-IN -> Clean Landing + Sign In / Create Account (No clumsy extra tabs) */}
+        {/* VIEW 1: BEFORE SIGN-IN -> Airy, Focused Auth View */}
         {!user ? (
           <section className="ad-hero">
             <div className="ad-hero-copy">
-              <div className="ad-pill-row">
-                <span className="ad-pill">STRICTLY ONE-TO-ONE</span>
-                <span className="ad-pill">COUPLES &amp; BEST FRIENDS (BOY–GIRL DUOS)</span>
-                <span className="ad-pill">GUEST CHATS WITHOUT LOGIN</span>
-              </div>
+              <span className="ad-tag">END-TO-END ENCRYPTED · ONE-TO-ONE</span>
               <h1>
-                One Private Link. One QR Code. <br />
-                <span>For Couples &amp; Best Friends ♥</span>
+                One Private Link. <br />
+                <span>Just the Two of You.</span>
               </h1>
               <p className="ad-lead">
-                Whether you are <strong>romantic partners</strong> or <strong>two best friends (boy &amp; girl dosts)</strong>, sign in to generate your single active <strong>Guest Website Link, 6-Digit Passcode &amp; Custom QR Code</strong>. When your partner or bestie scans the QR on their phone, it opens a login-free private 1-on-1 room — with voice notes, live snaps, location treasure hunts, and surprise perks.
+                Create one revocable QR &amp; 6-digit passcode room with zero-knowledge ECDH P-256
+                encryption. Your partner joins directly from any browser without creating an account.
               </p>
 
-              <div className="ad-stat-grid">
-                <div>
-                  <small>Strict Single-Partner Rule</small>
-                  <strong>1 Active QR &amp; OTP at a time (Revoke required to reset)</strong>
+              <div className="ad-hero-specs" aria-label="Security architecture highlights">
+                <div className="ad-hero-spec-row">
+                  <strong>Zero-Knowledge ECDH P-256 + AES-256-GCM</strong>
+                  <span>Device keys never leave your browser; verify with a 30-digit Safety Number.</span>
                 </div>
-                <div>
-                  <small>Partner Experience</small>
-                  <strong>Scans QR → Enters Consent &amp; OTP → Instant Chat</strong>
+                <div className="ad-hero-spec-row">
+                  <strong>Single-Partner Device Lock</strong>
+                  <span>One active 6-digit OTP &amp; QR at a time — no third person can enter in between.</span>
+                </div>
+                <div className="ad-hero-spec-row">
+                  <strong>One-Tap Permanent Revoke</strong>
+                  <span>Instantly closes the room, wipes chat history, and locks out the guest session.</span>
                 </div>
               </div>
             </div>
@@ -1647,26 +1780,24 @@ function App() {
               <div className="ad-card">
                 <div className="ad-qr-hub-grid">
                   <div className="ad-qr-hub-info">
-                    <div className="ad-pill-row">
-                      <span className="ad-pill">🔒 SINGLE ACTIVE COUPLE PASS</span>
-                      <span className="ad-pill">
-                        {activeConnection?.status === 'active'
-                          ? `● CONNECTED WITH ${activeConnection.peerDisplayName.toUpperCase()}`
-                          : '⏳ WAITING FOR PARTNER OTP'}
-                      </span>
-                    </div>
+                    <span className="ad-tag">
+                      {activeConnection?.status === 'active'
+                        ? `● CONNECTED WITH ${activeConnection.peerDisplayName.toUpperCase()}`
+                        : 'ACTIVE 1-ON-1 INVITE · WAITING FOR PARTNER'}
+                    </span>
 
                     <h2>
                       {activeInvite.creatorCustomName || user.displayName} ♥{' '}
                       {activeInvite.partnerCustomName || activeInvite.recipientHint}
                     </h2>
                     <p className="ad-muted">
-                      Send this unique Second App (Guest) Link or QR code to your partner. Scanning the QR code opens the dedicated login-free Guest Chat Page where they enter this <strong>6-Digit OTP</strong> to connect with you.
+                      Share the QR code or invite link along with this 6-digit passcode. Only one
+                      partner can pair at a time.
                     </p>
 
                     <div className="ad-otp-highlight">
                       <div>
-                        <span className="ad-otp-label">UNIQUE 6-DIGIT COUPLE OTP</span>
+                        <span className="ad-otp-label">6-DIGIT PASSCODE</span>
                         <div className="ad-otp-digits">{activeInvite.verificationCode}</div>
                       </div>
                       <button
@@ -1679,16 +1810,9 @@ function App() {
                     </div>
 
                     <div className="ad-copy-box">
-                      <small>Your Private Partner Invite Link (Primary Guest Portal) ♥</small>
+                      <small>Private Invite Link</small>
                       <code>{guestInviteLink}</code>
                     </div>
-
-                    {inviteLinks.guestAppUrl && inviteLinks.guestAppUrl !== guestInviteLink && (
-                      <div className="ad-copy-box" style={{ marginTop: '8px' }}>
-                        <small>Dedicated Guest Connector Site (guest-site) ♥</small>
-                        <code>{inviteLinks.guestAppUrl}</code>
-                      </div>
-                    )}
 
                     <div className="ad-cta-row">
                       <button
@@ -1696,67 +1820,31 @@ function App() {
                         className="ad-btn ad-btn-primary"
                         onClick={() => copyText(guestInviteLink, 'Partner Invite Link')}
                       >
-                        📋 Copy Link to Send to Partner
+                        Copy Invite Link
                       </button>
 
-                      {inviteLinks.guestAppUrl && inviteLinks.guestAppUrl !== guestInviteLink && (
-                        <button
-                          type="button"
-                          className="ad-btn ad-btn-secondary"
-                          onClick={() => copyText(inviteLinks.guestAppUrl, 'Guest Connector Site Link')}
-                        >
-                          📋 Copy Guest Connector Link
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="ad-btn ad-btn-secondary"
-                        onClick={() => {
-                          enableSingleDevicePartnerTestMode();
-                          if (guestInviteLink && !isAndroidApkRuntime()) {
-                            window.location.href = guestInviteLink;
-                          } else {
-                            setShowInlineGuestPortal(true);
-                          }
-                        }}
-                      >
-                        🔑 Open Guest OTP Portal
-                      </button>
-
-                      {typeof navigator !== 'undefined' && navigator.share && (
-                        <button
-                          type="button"
-                          className="ad-btn ad-btn-secondary"
-                          onClick={() => {
-                            navigator
-                              .share({
-                                title: 'Our Private AFTERDARK Couple Chat ♥',
-                                text: `Join our private 1-on-1 chat! Use 6-digit OTP: ${activeInvite.verificationCode}`,
-                                url: guestInviteLink
-                              })
-                              .catch(() => {});
-                          }}
-                        >
-                          📲 Share to Partner’s Phone
-                        </button>
-                      )}
-
-                      <button
-                        type="button"
-                        className="ad-btn ad-btn-secondary"
-                        onClick={() => setShowCustomDomainConfig((prev) => !prev)}
-                      >
-                        ⚙️ Guest Connector Domain
-                      </button>
-
-                      {activeConnection?.status === 'active' && (
+                      {activeConnection?.status === 'active' ? (
                         <button
                           type="button"
                           className="ad-btn ad-btn-secondary"
                           onClick={() => setTab('chat')}
                         >
-                          Open Private Chat with {activeConnection.peerDisplayName} ♥
+                          Open Chat with {activeConnection.peerDisplayName}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          className="ad-btn ad-btn-secondary"
+                          onClick={() => {
+                            enableSingleDevicePartnerTestMode();
+                            if (guestInviteLink && !isAndroidApkRuntime()) {
+                              window.location.href = guestInviteLink;
+                            } else {
+                              setShowInlineGuestPortal(true);
+                            }
+                          }}
+                        >
+                          Open Guest Portal
                         </button>
                       )}
 
@@ -1766,54 +1854,85 @@ function App() {
                         onClick={handleRevokeInviteAndQr}
                         disabled={busy}
                       >
-                        🔒 Revoke Access &amp; Remove QR Code
+                        Revoke Access
                       </button>
                     </div>
 
-                    {showCustomDomainConfig && (
-                      <div className="ad-collapsible-drawer" style={{ marginTop: 12 }}>
-                        <div className="ad-drawer-head">
-                          <strong>🌐 Guest Connector Base URL</strong>
-                          <button
-                            type="button"
-                            className="ad-btn-close"
-                            onClick={() => setShowCustomDomainConfig(false)}
-                          >
-                            ✕ Close
-                          </button>
-                        </div>
-                        <p className="ad-muted" style={{ fontSize: '0.84rem', margin: '4px 0 8px' }}>
-                          Leave blank (recommended) to use the live APK-crafted Guest interface on the same server for instant cross-device OTP verification:
-                        </p>
-                        <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                          <input
-                            type="url"
-                            placeholder="Auto (Same Server /guest — Recommended)"
-                            value={customGuestOrigin}
-                            onChange={(e) => {
-                              const val = e.target.value;
-                              setCustomGuestOrigin(val);
-                              localStorage.setItem(CUSTOM_GUEST_ORIGIN_KEY, val);
-                            }}
-                            style={{ flex: 1, minWidth: '220px' }}
-                          />
+                    <div style={{ marginTop: 10 }}>
+                      <button
+                        type="button"
+                        className="ad-link-toggle"
+                        onClick={() => setShowMoreInviteOptions((prev) => !prev)}
+                      >
+                        {showMoreInviteOptions ? 'Hide extra link options ▴' : 'More link & domain options ▾'}
+                      </button>
+                    </div>
+
+                    {showMoreInviteOptions && (
+                      <div className="ad-collapsible-drawer" style={{ marginTop: 10 }}>
+                        <div className="ad-cta-row" style={{ marginBottom: 10 }}>
+                          {typeof navigator !== 'undefined' && navigator.share && (
+                            <button
+                              type="button"
+                              className="ad-btn ad-btn-secondary"
+                              onClick={() => {
+                                navigator
+                                  .share({
+                                    title: 'Private AFTERDARK Room',
+                                    text: `Join our private room with 6-digit OTP: ${activeInvite.verificationCode}`,
+                                    url: guestInviteLink
+                                  })
+                                  .catch(() => {});
+                              }}
+                            >
+                              Share via Device
+                            </button>
+                          )}
+                          {inviteLinks.guestAppUrl && inviteLinks.guestAppUrl !== guestInviteLink && (
+                            <button
+                              type="button"
+                              className="ad-btn ad-btn-secondary"
+                              onClick={() => copyText(inviteLinks.guestAppUrl, 'Alternate Guest Link')}
+                            >
+                              Copy Alternate Guest Link
+                            </button>
+                          )}
                           <button
                             type="button"
                             className="ad-btn ad-btn-secondary"
-                            onClick={() => {
-                              setCustomGuestOrigin('');
-                              localStorage.removeItem(CUSTOM_GUEST_ORIGIN_KEY);
-                            }}
+                            onClick={() => setShowCustomDomainConfig((prev) => !prev)}
                           >
-                            Reset to Auto (Recommended)
+                            Custom Domain
                           </button>
                         </div>
+
+                        {showCustomDomainConfig && (
+                          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+                            <input
+                              type="url"
+                              placeholder="Auto (Same Server /guest — Recommended)"
+                              value={customGuestOrigin}
+                              onChange={(e) => {
+                                const val = e.target.value;
+                                setCustomGuestOrigin(val);
+                                localStorage.setItem(CUSTOM_GUEST_ORIGIN_KEY, val);
+                              }}
+                              style={{ flex: 1, minWidth: '220px' }}
+                            />
+                            <button
+                              type="button"
+                              className="ad-btn ad-btn-secondary"
+                              onClick={() => {
+                                setCustomGuestOrigin('');
+                                localStorage.removeItem(CUSTOM_GUEST_ORIGIN_KEY);
+                              }}
+                            >
+                              Reset
+                            </button>
+                          </div>
+                        )}
                       </div>
                     )}
-
-                    <p className="ad-lock-notice">
-                      * Strict 1-on-1 Privacy: You cannot generate another link or QR code while this one is active. Click <strong>Revoke Access &amp; Remove QR Code</strong> to disable this link and generate a new one.
-                    </p>
                   </div>
 
                   <div className="ad-qr-hub-visual">
@@ -1916,111 +2035,130 @@ function App() {
               </div>
             ) : (
               <div className="ad-card ad-focused-chat-shell">
-                {/* Clean Chat Topbar with Hidden/Toggleable Actions (No private Channel ID or OTP exposed) */}
-                <div className="ad-chat-header">
-                  <div>
-                    <span className="ad-tag">
-                      ● PRIVATE 1-ON-1 ROOM · LIVE CONNECTION
-                    </span>
+                {/* Clean, Uncluttered Chat Header */}
+                <div className="ad-chat-header ad-chat-header-clean">
+                  <div className="ad-chat-title-group">
                     <h2>
-                      {activeInvite?.creatorCustomName || user.displayName} &amp;{' '}
-                      {activeConnection.peerDisplayName} ♥
+                      {activeConnection.peerDisplayName}
                     </h2>
+                    <span className="ad-chat-live-meta">
+                      ● Live 1-on-1 · End-to-End Encrypted
+                    </span>
                   </div>
 
-                  <div className="ad-chat-toolbar">
+                  <div className="ad-chat-compact-actions">
                     <button
                       type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'treasure' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) => (prev === 'treasure' ? 'none' : 'treasure'))
-                      }
-                      style={{
-                        borderColor:
-                          elapsedChatMinutes >= 10
-                            ? 'rgba(251, 191, 36, 0.75)'
-                            : 'rgba(167, 139, 250, 0.45)',
-                        background:
-                          elapsedChatMinutes >= 10
-                            ? 'rgba(251, 191, 36, 0.16)'
-                            : undefined
-                      }}
+                      className="ad-tool-btn ad-e2ee-shield-btn"
+                      onClick={() => setShowSafetyModal(true)}
+                      title="Verify ECDH P-256 End-to-End Encryption Safety Number"
                     >
-                      🗺️ {elapsedChatMinutes >= 10 ? 'Treasure Hunt Unlocked!' : 'Treasure Hunt & Tasks'}
+                      🔒 E2EE
                     </button>
                     <button
                       type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'store' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) => (prev === 'store' ? 'none' : 'store'))
-                      }
+                      className={`ad-tool-btn ${showExtrasMenu || activeChatDrawer !== 'none' ? 'active' : ''}`}
+                      onClick={() => setShowExtrasMenu((prev) => !prev)}
+                      aria-expanded={showExtrasMenu}
                     >
-                      🛍️ Private Offers &amp; Cafes ({userCity === 'Patna' ? 'Patna/Bihar' : userCity})
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'photos' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) => (prev === 'photos' ? 'none' : 'photos'))
-                      }
-                    >
-                      📸 Photos ({photos.length})
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'calendar' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) => (prev === 'calendar' ? 'none' : 'calendar'))
-                      }
-                    >
-                      🕯️ Plan Outing / Date
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'rooftop3d' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) =>
-                          prev === 'rooftop3d' ? 'none' : 'rooftop3d'
-                        )
-                      }
-                    >
-                      🌙 3D Rooftop
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-tool-btn ${activeChatDrawer === 'flirt' ? 'active' : ''}`}
-                      onClick={() =>
-                        setActiveChatDrawer((prev) => (prev === 'flirt' ? 'none' : 'flirt'))
-                      }
-                    >
-                      💬 Fun &amp; Flirt Lines
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-tool-btn ${soundEnabled ? 'active' : ''}`}
-                      onClick={() => {
-                        const next = !soundEnabled;
-                        setSoundEnabled(next);
-                        if (next) playIncomingMessageSound(true, 'creator');
-                      }}
-                      title="Toggle incoming partner message sound alert"
-                    >
-                      {soundEnabled ? '🔔 Sound: ON' : '🔇 Sound: OFF'}
+                      Extras {showExtrasMenu ? '▴' : '▾'}
                     </button>
                     <button
                       type="button"
                       className="ad-tool-btn danger"
                       onClick={handleRevokeInviteAndQr}
+                      disabled={busy}
                     >
-                      🔒 Revoke &amp; End
+                      Revoke
                     </button>
                   </div>
                 </div>
 
-                {/* SAME-THEME FLIPKART OFFICIAL REDIRECT & BUILT-IN BRAND QUICK BAR */}
-                <FlipkartBrandQuickStrip
-                  userCity={userCity}
-                  onOpenBrandDrawer={handleOpenBrandDrawer}
+                {/* Compact Toggleable Extras Menu (Replaces 8-button sprawl + always-open brand strip) */}
+                {showExtrasMenu && (
+                  <div className="ad-extras-menu" role="menu">
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'photos' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'photos' ? 'none' : 'photos'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      📸 Photos ({photos.length})
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'calendar' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'calendar' ? 'none' : 'calendar'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      🕯️ Plan Date
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'store' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      🛍️ Offers &amp; Cafes
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'flirt' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'flirt' ? 'none' : 'flirt'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      💬 Flirt Lines
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'rooftop3d' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'rooftop3d' ? 'none' : 'rooftop3d'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      🌙 3D Rooftop
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${activeChatDrawer === 'treasure' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'treasure' ? 'none' : 'treasure'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      🗺️ Treasure Hunt
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-extras-item ${soundEnabled ? 'active' : ''}`}
+                      onClick={() => {
+                        const next = !soundEnabled;
+                        setSoundEnabled(next);
+                        if (next) playIncomingMessageSound(true, 'creator');
+                      }}
+                    >
+                      {soundEnabled ? '🔔 Sound: On' : '🔇 Sound: Off'}
+                    </button>
+                  </div>
+                )}
+
+                <E2eeSafetyModal
+                  open={showSafetyModal}
+                  onClose={() => setShowSafetyModal(false)}
+                  inviteToken={activeConnection.inviteToken || activeInvite?.inviteToken || ''}
+                  connectionId={activeConnection.id}
+                  channelId={activeConnection.channelId || ''}
+                  partnerName={activeConnection.peerDisplayName}
+                  onPassphraseUpdated={() => loadConnectionDetails(activeConnection, token)}
                 />
 
                 {/* COLLAPSIBLE DRAWER 1: SEND & SAVE PHOTOS */}
@@ -2251,54 +2389,6 @@ function App() {
                   }}
                 />
 
-                {/* 10-Minute Milestone Auto-Suggestion Banner */}
-                {(elapsedChatMinutes >= 10 || messages.length >= 12) &&
-                  !treasurePromptDismissed &&
-                  activeChatDrawer !== 'treasure' && (
-                    <div
-                      style={{
-                        margin: '6px 0 10px',
-                        padding: '10px 14px',
-                        borderRadius: '14px',
-                        background:
-                          'linear-gradient(135deg, rgba(251, 191, 36, 0.16), rgba(244, 63, 94, 0.16))',
-                        border: '1px solid rgba(251, 191, 36, 0.45)',
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: '10px',
-                        flexWrap: 'wrap'
-                      }}
-                    >
-                      <span style={{ fontSize: '0.82rem', color: '#fef3c7' }}>
-                        🗺️ <strong>10+ Min Vibe Milestone!</strong> Unlock your live{' '}
-                        <strong>{userCity} Treasure Hunt &amp; Secret Duo Task</strong> (for couples &amp; best friends).
-                      </span>
-                      <div style={{ display: 'flex', gap: '6px' }}>
-                        <button
-                          type="button"
-                          className="ad-tool-btn"
-                          style={{
-                            background: 'linear-gradient(135deg, #f59e0b, #ec4899)',
-                            color: '#fff',
-                            border: 'none',
-                            fontWeight: 700
-                          }}
-                          onClick={() => setActiveChatDrawer('treasure')}
-                        >
-                          🎯 Play {userCity} Treasure Hunt
-                        </button>
-                        <button
-                          type="button"
-                          className="ad-btn-close"
-                          onClick={() => setTreasurePromptDismissed(true)}
-                        >
-                          ✕
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
                 {/* CENTERED PRIVATE MODAL: ONE-SIDED PARTNER CHECKOUT & LOCAL CAFE DISCOVERY */}
                 <InlineCommerceDrawer
                   open={activeChatDrawer === 'store'}
@@ -2369,27 +2459,6 @@ function App() {
                   )}
                   <div ref={chatEndRef} />
                 </div>
-
-                {aiInsight?.suggestedFlirtReply && (
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: '8px',
-                      padding: '4px 10px',
-                      fontSize: '0.75rem'
-                    }}
-                  >
-                    <button
-                      type="button"
-                      className="ad-flirt-chip"
-                      onClick={() => handleSendQuickFlirt(aiInsight.suggestedFlirtReply)}
-                      title="Tap to send AI-crafted Hinglish flirt reply"
-                    >
-                      ✨ {aiInsight.suggestedFlirtReply}
-                    </button>
-                  </div>
-                )}
 
                 <form className="ad-chat-input" onSubmit={handleSendMessage}>
                   <ChatMediaInputActions

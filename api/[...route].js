@@ -1,11 +1,13 @@
 import {
   createHash,
   createHmac,
+  createVerify,
   randomBytes,
   randomInt,
   scrypt as scryptCb,
   timingSafeEqual
 } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
 import { getLocalDatabase, ObjectId } from './local-db.js';
 import { brandCatalog, CITY_PROFILES, analyzeChatContextLocally } from '../src/commerce-data.js';
@@ -27,6 +29,285 @@ import {
 } from '../src/e2ee-crypto.js';
 
 const scrypt = promisify(scryptCb);
+
+// =========================================================================
+// FIREBASE PUBLIC CONFIG + CRYPTOGRAPHIC RS256 ID TOKEN VERIFIER
+// =========================================================================
+let cachedFirebaseAppletConfig = null;
+function loadFirebaseAppletConfig() {
+  if (cachedFirebaseAppletConfig !== null) return cachedFirebaseAppletConfig;
+  try {
+    const raw = readFileSync(new URL('../firebase-applet-config.json', import.meta.url), 'utf8');
+    cachedFirebaseAppletConfig = JSON.parse(raw);
+  } catch {
+    cachedFirebaseAppletConfig = {};
+  }
+  return cachedFirebaseAppletConfig;
+}
+
+const GOOGLE_CERTS_URL =
+  'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+let googleCertsCache = { certs: null, expiresAt: 0 };
+
+async function getGoogleSecureTokenCerts() {
+  const now = Date.now();
+  if (googleCertsCache.certs && now < googleCertsCache.expiresAt) {
+    return googleCertsCache.certs;
+  }
+  const resp = await fetch(GOOGLE_CERTS_URL, { method: 'GET' });
+  if (!resp.ok) {
+    throw new Error('Unable to fetch Firebase public verification certificates.');
+  }
+  const cacheControl = String(resp.headers.get('cache-control') || '');
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeMs = maxAgeMatch ? Math.max(60, Number(maxAgeMatch[1])) * 1000 : 3600 * 1000;
+  const certs = await resp.json();
+  googleCertsCache = { certs, expiresAt: now + maxAgeMs };
+  return certs;
+}
+
+function getExpectedFirebaseProjectId() {
+  const cfg = loadFirebaseAppletConfig();
+  return String(
+    process.env.FIREBASE_PROJECT_ID ||
+      process.env.VITE_FIREBASE_PROJECT_ID ||
+      cfg.projectId ||
+      ''
+  ).trim();
+}
+
+export async function verifyFirebaseIdToken(idToken, { fetchCertsFn = getGoogleSecureTokenCerts } = {}) {
+  const token = String(idToken || '').trim();
+  const segments = token.split('.');
+  if (segments.length !== 3) {
+    throw new Error('Invalid Firebase ID token format.');
+  }
+  const [headerB64, payloadB64, sigB64] = segments;
+  let header;
+  let payload;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('Malformed Firebase ID token payload.');
+  }
+
+  if (header?.alg !== 'RS256' || !header?.kid) {
+    throw new Error('Unsupported Firebase ID token signature algorithm.');
+  }
+
+  const expectedProjectId = getExpectedFirebaseProjectId();
+  if (!expectedProjectId) {
+    throw new Error('Firebase project ID is not configured on server.');
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload?.aud !== expectedProjectId) {
+    throw new Error('Firebase ID token audience mismatch.');
+  }
+  if (payload?.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    throw new Error('Firebase ID token issuer mismatch.');
+  }
+  if (!payload?.sub || typeof payload.sub !== 'string' || payload.sub.length > 128) {
+    throw new Error('Firebase ID token missing valid subject UID.');
+  }
+  if (!payload?.exp || Number(payload.exp) <= nowSec) {
+    throw new Error('Firebase ID token has expired. Please sign in again.');
+  }
+  if (!payload?.iat || Number(payload.iat) > nowSec + 300) {
+    throw new Error('Firebase ID token issued-at timestamp is invalid.');
+  }
+  if (!payload?.email || payload?.email_verified !== true) {
+    throw new Error('Firebase account must have a verified email address.');
+  }
+
+  const certs = await fetchCertsFn();
+  const pemCert = certs?.[header.kid];
+  if (!pemCert) {
+    throw new Error('Firebase ID token signing key not recognized.');
+  }
+
+  const verifier = createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const sigBytes = Buffer.from(sigB64, 'base64url');
+  const isValid = verifier.verify(pemCert, sigBytes);
+  if (!isValid) {
+    throw new Error('Firebase ID token cryptographic signature verification failed.');
+  }
+
+  return {
+    uid: String(payload.sub),
+    email: String(payload.email).trim().toLowerCase(),
+    emailVerified: true,
+    displayName: String(payload.name || payload.email.split('@')[0] || 'Creator').trim().slice(0, 40),
+    photoURL: String(payload.picture || '').trim().slice(0, 512)
+  };
+}
+
+// =========================================================================
+// REAL-TIME SSE HUB FOR INSTANT E2EE MESSAGE DELIVERY & INSTANT REVOCATION
+// =========================================================================
+const channelSseClients = new Map();
+
+function subscribeChannelSse(channelId, res) {
+  if (!channelId) return () => {};
+  let set = channelSseClients.get(channelId);
+  if (!set) {
+    set = new Set();
+    channelSseClients.set(channelId, set);
+  }
+  set.add(res);
+  return () => {
+    set.delete(res);
+    if (set.size === 0) channelSseClients.delete(channelId);
+  };
+}
+
+function publishChannelEvent(channelId, eventPayload) {
+  if (!channelId) return;
+  const set = channelSseClients.get(channelId);
+  if (!set || set.size === 0) return;
+  const frame = `data: ${JSON.stringify(eventPayload)}\n\n`;
+  for (const clientRes of [...set]) {
+    try {
+      clientRes.write(frame);
+    } catch {
+      set.delete(clientRes);
+    }
+  }
+}
+
+function sanitizePublicJwk(jwk) {
+  if (!jwk || typeof jwk !== 'object') return null;
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || typeof jwk.x !== 'string' || typeof jwk.y !== 'string') {
+    return null;
+  }
+  return { kty: 'EC', crv: 'P-256', x: jwk.x.slice(0, 128), y: jwk.y.slice(0, 128), ext: true };
+}
+
+async function isRoomRevoked(db, { inviteToken = '', connectionId = '', channelId = '' } = {}) {
+  const clauses = [];
+  if (inviteToken) clauses.push({ inviteToken: String(inviteToken) });
+  if (connectionId) clauses.push({ connectionId: String(connectionId) });
+  if (channelId) clauses.push({ channelId: String(channelId) });
+  if (clauses.length === 0) return false;
+
+  const tombstone = await db.collection('revoked_rooms').findOne({ $or: clauses });
+  if (tombstone) return true;
+
+  if (inviteToken) {
+    const revInvite = await db.collection('invites').findOne({
+      inviteToken: String(inviteToken),
+      status: 'revoked'
+    });
+    if (revInvite) return true;
+  }
+  return false;
+}
+
+async function purgeAndRevokeRooms(db, { creatorId = null, inviteToken = '', connectionId = '', channelId = '' } = {}) {
+  const nowIso = new Date().toISOString();
+  const connOr = [];
+  if (creatorId) connOr.push({ creatorId });
+  if (inviteToken) connOr.push({ inviteToken: String(inviteToken) });
+  if (channelId) connOr.push({ channelId: String(channelId) });
+  if (connectionId) {
+    const cidStr = String(connectionId);
+    connOr.push({ _id: /^[a-fA-F0-9]{24}$/.test(cidStr) ? new ObjectId(cidStr) : cidStr });
+  }
+
+  const matchedConns = connOr.length
+    ? await db.collection('connections').find({ $or: connOr }).toArray()
+    : [];
+
+  const invOr = [];
+  if (creatorId) invOr.push({ creatorId });
+  if (inviteToken) invOr.push({ inviteToken: String(inviteToken) });
+  if (channelId) invOr.push({ channelId: String(channelId) });
+  for (const c of matchedConns) {
+    if (c.inviteToken) invOr.push({ inviteToken: c.inviteToken });
+  }
+
+  const matchedInvites = invOr.length
+    ? await db.collection('invites').find({ $or: invOr }).toArray()
+    : [];
+
+  const revokedTokens = new Set();
+  const revokedConnIds = new Set();
+  const revokedChannels = new Set();
+
+  if (inviteToken) revokedTokens.add(String(inviteToken));
+  if (connectionId) revokedConnIds.add(String(connectionId));
+  if (channelId) revokedChannels.add(String(channelId));
+
+  for (const inv of matchedInvites) {
+    if (inv.inviteToken) revokedTokens.add(String(inv.inviteToken));
+    if (inv.channelId) revokedChannels.add(String(inv.channelId));
+  }
+  for (const c of matchedConns) {
+    revokedConnIds.add(c._id.toString());
+    if (c.inviteToken) revokedTokens.add(String(c.inviteToken));
+    const ch = c.channelId || buildChannelId(c.inviteToken, c._id.toString());
+    if (ch) revokedChannels.add(ch);
+  }
+
+  if (invOr.length) {
+    await db.collection('invites').updateMany(
+      { $or: invOr },
+      { $set: { status: 'revoked', revokedAt: nowIso } }
+    );
+  }
+  if (connOr.length) {
+    await db.collection('connections').updateMany(
+      { $or: connOr },
+      { $set: { status: 'closed', closedAt: nowIso } }
+    );
+  }
+
+  // Record tombstones so revoked rooms can NEVER be resurrected on cold start
+  for (const tok of revokedTokens) {
+    await db.collection('revoked_rooms').insertOne({
+      inviteToken: tok,
+      revokedAt: nowIso
+    });
+  }
+  for (const cid of revokedConnIds) {
+    await db.collection('revoked_rooms').insertOne({
+      connectionId: cid,
+      revokedAt: nowIso
+    });
+  }
+  for (const ch of revokedChannels) {
+    await db.collection('revoked_rooms').insertOne({
+      channelId: ch,
+      revokedAt: nowIso
+    });
+  }
+
+  // Permanently wipe guest sessions, messages, photos, and dates for revoked rooms
+  for (const c of matchedConns) {
+    await db.collection('guest_sessions').deleteMany({ connectionId: c._id });
+    await db.collection('messages').deleteMany({ connectionId: c._id });
+    await db.collection('photos').deleteMany({ connectionId: c._id });
+    await db.collection('dates').deleteMany({ connectionId: c._id });
+  }
+  for (const tok of revokedTokens) {
+    await db.collection('guest_sessions').deleteMany({ inviteToken: tok });
+    await db.collection('messages').deleteMany({ inviteToken: tok });
+  }
+  for (const ch of revokedChannels) {
+    await db.collection('guest_sessions').deleteMany({ channelId: ch });
+    await db.collection('messages').deleteMany({ channelId: ch });
+    publishChannelEvent(ch, { type: 'revoked', channelId: ch, revokedAt: nowIso });
+  }
+
+  return {
+    revokedTokens: [...revokedTokens],
+    revokedConnIds: [...revokedConnIds],
+    revokedChannels: [...revokedChannels]
+  };
+}
 
 // =========================================================================
 // CRYPTOGRAPHIC SESSION SIGNING & BRUTE-FORCE INTRUSION SHIELD
@@ -412,9 +693,25 @@ async function getGuestFromRequest(req, db) {
   const rawToken = extractBearerToken(req);
   if (!rawToken) return null;
   const tokenHash = hashValue(rawToken);
-  let guestSession = await db.collection('guest_sessions').findOne({
-    tokenHash
-  });
+  const verifiedGuest = verifyTokenPayload(rawToken, 'ad_g2');
+
+  // Check revocation tombstones FIRST so a revoked room can NEVER be resurrected or accessed!
+  if (verifiedGuest) {
+    const tokenChannel = buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(verifiedGuest.cid || ''));
+    const revoked = await isRoomRevoked(db, {
+      inviteToken: verifiedGuest.inv || '',
+      connectionId: verifiedGuest.cid ? String(verifiedGuest.cid) : '',
+      channelId: tokenChannel
+    });
+    if (revoked) {
+      return {
+        revoked: true,
+        error: 'This private room has been revoked and permanently closed by your partner.'
+      };
+    }
+  }
+
+  let guestSession = await db.collection('guest_sessions').findOne({ tokenHash });
   let connection = null;
 
   if (guestSession) {
@@ -425,52 +722,53 @@ async function getGuestFromRequest(req, db) {
         ? new ObjectId(String(guestSession.connectionId))
         : guestSession.connectionId;
     connection = await db.collection('connections').findOne({ _id: connectionId });
-  } else {
-    // Stateless cold-start rehydration ONLY if the guest token has a valid HMAC signature
-    const verifiedGuest = verifyTokenPayload(rawToken, 'ad_g2');
-    if (verifiedGuest && verifiedGuest.cid) {
-      const cid = /^[a-fA-F0-9]{24}$/.test(String(verifiedGuest.cid))
-        ? new ObjectId(String(verifiedGuest.cid))
-        : verifiedGuest.cid;
-      connection = await db.collection('connections').findOne({ _id: cid });
-      if (!connection && verifiedGuest.inv) {
-        connection = await db.collection('connections').findOne({
-          inviteToken: verifiedGuest.inv,
-          status: 'active'
-        });
-      }
-      if (!connection && verifiedGuest.otp) {
-        const nowIso = new Date().toISOString();
-        const channelId = buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(cid));
-        await db.collection('connections').insertOne({
-          _id: cid,
-          creatorId: null,
-          creatorDisplayName: 'Your Partner',
-          guestDisplayName: verifiedGuest.name || 'Meri Jaan',
-          guestDeviceId: verifiedGuest.dev || '',
-          recipientHint: verifiedGuest.name || 'Meri Jaan',
-          inviteToken: verifiedGuest.inv || `otp_${verifiedGuest.otp}`,
-          verificationCode: verifiedGuest.otp,
-          channelId,
-          status: 'active',
-          createdAt: nowIso,
-          approvedAt: nowIso
-        });
-        connection = await db.collection('connections').findOne({ _id: cid });
-      }
-      if (connection && connection.status === 'active') {
-        guestSession = {
-          tokenHash,
-          connectionId: connection._id,
-          inviteToken: verifiedGuest.inv || connection.inviteToken || '',
-          guestDeviceId: verifiedGuest.dev || connection.guestDeviceId || '',
-          guestDisplayName: verifiedGuest.name || connection.guestDisplayName || 'Meri Jaan'
-        };
-      }
+  } else if (verifiedGuest && verifiedGuest.cid) {
+    // Only lookup existing non-revoked connection — NEVER recreate a missing/closed room!
+    const cid = /^[a-fA-F0-9]{24}$/.test(String(verifiedGuest.cid))
+      ? new ObjectId(String(verifiedGuest.cid))
+      : verifiedGuest.cid;
+    connection = await db.collection('connections').findOne({ _id: cid });
+    if (!connection && verifiedGuest.inv) {
+      connection = await db.collection('connections').findOne({
+        inviteToken: verifiedGuest.inv
+      });
+    }
+    if (connection && connection.status === 'active') {
+      guestSession = {
+        tokenHash,
+        connectionId: connection._id,
+        inviteToken: verifiedGuest.inv || connection.inviteToken || '',
+        guestDeviceId: verifiedGuest.dev || connection.guestDeviceId || '',
+        guestDisplayName: verifiedGuest.name || connection.guestDisplayName || 'Meri Jaan'
+      };
     }
   }
 
-  if (!connection || connection.status !== 'active') return null;
+  if (!connection) {
+    return {
+      revoked: true,
+      error: 'This private room is no longer active or has been revoked.'
+    };
+  }
+
+  if (connection.status !== 'active') {
+    return {
+      revoked: true,
+      error: 'This private room has been revoked and permanently closed by your partner.'
+    };
+  }
+
+  const connRevoked = await isRoomRevoked(db, {
+    inviteToken: connection.inviteToken || '',
+    connectionId: connection._id.toString(),
+    channelId: connection.channelId || ''
+  });
+  if (connRevoked) {
+    return {
+      revoked: true,
+      error: 'This private room has been revoked and permanently closed by your partner.'
+    };
+  }
 
   // Enforce 1-on-1 Device Lock: A 3rd device cannot use or hijack an active guest session!
   const reqDeviceId = getRequestDeviceId(req);
@@ -527,6 +825,8 @@ function formatConnectionForCreator(conn) {
     role: 'creator',
     inviteToken: conn.inviteToken || '',
     verificationCode: conn.verificationCode || '',
+    creatorPublicKeyJwk: conn.creatorPublicKeyJwk || null,
+    guestPublicKeyJwk: conn.guestPublicKeyJwk || null,
     createdAt: conn.createdAt,
     approvedAt: conn.approvedAt || conn.createdAt
   };
@@ -549,35 +849,46 @@ function formatConnectionForGuest(conn) {
     role: 'invitee',
     inviteToken: conn.inviteToken || '',
     verificationCode: conn.verificationCode || '',
+    creatorPublicKeyJwk: conn.creatorPublicKeyJwk || null,
+    guestPublicKeyJwk: conn.guestPublicKeyJwk || null,
     createdAt: conn.createdAt,
     approvedAt: conn.approvedAt || conn.createdAt
   };
 }
 
+// TRUE ZERO-KNOWLEDGE MESSAGE FORMATTER: Never decrypts client E2EE ciphertext on the server!
 async function formatMessageDocAsync(m, defaultRole = 'creator', verificationCode = '') {
-  let rawBody = m.body || m.text || '';
+  const rawBody = m.body || m.text || '';
   const e2eeCiphertext = m.e2eeCiphertext || (isE2eeCiphertext(rawBody) ? rawBody : '');
+  let displayBody = rawBody;
 
-  if (isE2eeCiphertext(rawBody) && verificationCode) {
+  // Only decrypt if the server itself encrypted a legacy non-E2EE plaintext API request at rest.
+  // Client-side zero-knowledge ciphertexts (`!m.serverEncryptedAtRest`) are ALWAYS relayed verbatim!
+  if (m.serverEncryptedAtRest === true && isE2eeCiphertext(rawBody) && verificationCode) {
     try {
-      const dec = await decryptChatMessage(rawBody, { verificationCode });
+      const dec = await decryptChatMessage(rawBody, {
+        verificationCode,
+        channelId: m.channelId || '',
+        senderRole: m.senderRole || defaultRole
+      });
       if (dec.verified && !dec.locked && dec.plaintext) {
-        rawBody = dec.plaintext;
+        displayBody = dec.plaintext;
       }
     } catch {
-      // ignore
+      // keep rawBody
     }
   }
 
   return {
     id: m._id.toString(),
+    channelId: m.channelId || '',
     senderRole: m.senderRole || defaultRole,
     senderName: m.senderName || '',
-    body: rawBody,
-    text: rawBody,
+    body: displayBody,
+    text: displayBody,
     e2eeCiphertext,
     e2ee: Boolean(m.e2ee || isE2eeCiphertext(e2eeCiphertext) || isE2eeCiphertext(rawBody)),
-    e2eeAlg: m.e2eeAlg || 'AES-256-GCM-PBKDF2',
+    e2eeAlg: m.e2eeAlg || 'ECDH-P256-HKDF-SHA256-AES-256-GCM',
     keyFingerprint:
       m.keyFingerprint || (verificationCode ? deriveE2eeFingerprint(verificationCode) : ''),
     orderMeta: m.orderMeta || null,
@@ -631,12 +942,75 @@ export default async function handler(req, res) {
           versionTag: APP_VERSION_TAG,
           codename: APP_VERSION_CODENAME,
           service: 'afterdark-hyderabad-couples',
-          e2ee: 'AES-256-GCM-PBKDF2',
+          e2ee: 'ECDH-P256-HKDF-AES-256-GCM',
           indianBrandsCount: brandCatalog.length,
           traffic: trafficInfo
         },
         req
       );
+    }
+
+    // Real-time Server-Sent Events stream for instant E2EE message & revocation push
+    if (action === 'stream' && req.method === 'GET') {
+      const targetChannelId = String(url.searchParams.get('channelId') || '').trim();
+      const queryToken = String(url.searchParams.get('token') || '').trim();
+      const role = String(url.searchParams.get('role') || 'creator').trim();
+      if (!targetChannelId || !queryToken) {
+        return json(res, 401, { error: 'Channel ID and session token are required for live stream.' }, req);
+      }
+
+      const authReq = {
+        headers: {
+          ...req.headers,
+          authorization: `Bearer ${queryToken}`
+        }
+      };
+
+      let authorized = false;
+      if (role === 'guest') {
+        const gCtx = await getGuestFromRequest(authReq, db);
+        if (gCtx && !gCtx.revoked && !gCtx.intrusionBlocked && gCtx.connection) {
+          const connCh = gCtx.connection.channelId || buildChannelId(gCtx.connection.inviteToken, gCtx.connection._id.toString());
+          authorized = connCh === targetChannelId || gCtx.connection._id.toString() === targetChannelId;
+        }
+      } else {
+        const cCtx = await getCreatorFromRequest(authReq, db);
+        if (cCtx) {
+          const ownConn = await db.collection('connections').findOne({
+            creatorId: cCtx._id,
+            status: 'active',
+            $or: [{ channelId: targetChannelId }]
+          });
+          authorized = Boolean(ownConn);
+        }
+      }
+
+      if (!authorized) {
+        return json(res, 403, { error: 'Unauthorized live stream subscription.' }, req);
+      }
+
+      setCorsHeaders(req, res, trafficInfo);
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.write(`data: ${JSON.stringify({ type: 'connected', channelId: targetChannelId })}\n\n`);
+
+      const unsub = subscribeChannelSse(targetChannelId, res);
+      const keepAlive = setInterval(() => {
+        try {
+          res.write(': ping\n\n');
+        } catch {
+          clearInterval(keepAlive);
+          unsub();
+        }
+      }, 20000);
+
+      req.on('close', () => {
+        clearInterval(keepAlive);
+        unsub();
+      });
+      return;
     }
 
     if ((action === 'version' || action === 'traffic/status') && req.method === 'GET') {
@@ -1031,24 +1405,26 @@ export default async function handler(req, res) {
       );
     }
 
-    // Public Firebase Client Config Discovery (never exposes server secrets)
+    // Public Firebase Client Config Discovery (reads provisioned firebase-applet-config.json; never exposes server secrets)
     if (action === 'auth/firebase-config' && req.method === 'GET') {
+      const cfg = loadFirebaseAppletConfig();
       const apiKey = String(
-        process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || ''
+        process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || cfg.apiKey || ''
       ).trim();
       const projectId = String(
-        process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || ''
+        process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || cfg.projectId || ''
       ).trim();
       const authDomain = String(
         process.env.VITE_FIREBASE_AUTH_DOMAIN ||
           process.env.FIREBASE_AUTH_DOMAIN ||
+          cfg.authDomain ||
           (projectId ? `${projectId}.firebaseapp.com` : '')
       ).trim();
       const appId = String(
-        process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || ''
+        process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || cfg.appId || ''
       ).trim();
       const googleClientId = String(
-        process.env.VITE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || ''
+        process.env.VITE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || cfg.oAuthClientId || ''
       ).trim();
       return json(
         res,
@@ -1067,23 +1443,40 @@ export default async function handler(req, res) {
       );
     }
 
-    // Google Account Authentication (Firebase Auth / Google Sign-In)
+    // HARDENED Google Account Authentication (Cryptographic Firebase RS256 ID Token Verification ONLY!)
+    // SECURITY: NEVER trusts body.email or body.uid — extracts identity exclusively from verified JWT!
     if (action === 'auth/google' && req.method === 'POST') {
-      const email = String(body.email || '')
-        .trim()
-        .toLowerCase();
-      const googleUid = String(body.uid || body.sub || '').trim();
-      const photoURL = String(body.photoURL || '').trim();
-      const displayName =
-        String(body.displayName || '')
-          .trim()
-          .slice(0, 40) ||
-        email.split('@')[0] ||
-        'Google Partner';
-
-      if (!email || !email.includes('@')) {
-        return json(res, 400, { error: 'Valid Google Account email is required.' }, req);
+      const rawIdToken = String(body.idToken || '').trim();
+      if (!rawIdToken) {
+        return json(
+          res,
+          401,
+          {
+            error:
+              '🔒 Security Shield: Verified Firebase ID token is required for Google Sign-In. Unverified email login is blocked.'
+          },
+          req
+        );
       }
+
+      let verifiedClaims;
+      try {
+        verifiedClaims = await verifyFirebaseIdToken(rawIdToken);
+      } catch (verifyErr) {
+        return json(
+          res,
+          401,
+          {
+            error: `🔒 Security Shield: ${verifyErr?.message || 'Invalid or forged Firebase ID token.'}`
+          },
+          req
+        );
+      }
+
+      const email = verifiedClaims.email;
+      const googleUid = verifiedClaims.uid;
+      const photoURL = verifiedClaims.photoURL;
+      const displayName = verifiedClaims.displayName;
 
       let user = await db.collection('users').findOne({ email });
       const nowIso = new Date().toISOString();
@@ -1096,6 +1489,7 @@ export default async function handler(req, res) {
           googleUid,
           photoURL,
           authProvider: 'google',
+          emailVerified: true,
           createdAt: nowIso
         });
         user = {
@@ -1113,9 +1507,10 @@ export default async function handler(req, res) {
           {
             $set: {
               displayName: user.displayName || displayName,
-              googleUid: googleUid || user.googleUid || '',
+              googleUid,
               photoURL: photoURL || user.photoURL || '',
               authProvider: 'google',
+              emailVerified: true,
               updatedAt: nowIso
             }
           }
@@ -1260,32 +1655,21 @@ export default async function handler(req, res) {
       const creator = await getCreatorFromRequest(req, db);
       if (!creator) return json(res, 401, { error: 'Please sign in first.' }, req);
 
-      const nowIso = new Date().toISOString();
-      await db.collection('invites').updateMany(
-        { creatorId: creator._id, status: { $in: ['pending', 'active'] } },
-        { $set: { status: 'revoked', revokedAt: nowIso } }
-      );
-
-      const activeConns = await db
-        .collection('connections')
-        .find({ creatorId: creator._id, status: 'active' })
-        .toArray();
-
-      for (const conn of activeConns) {
-        await db.collection('guest_sessions').deleteMany({ connectionId: conn._id });
-      }
-
-      await db.collection('connections').updateMany(
-        { creatorId: creator._id, status: 'active' },
-        { $set: { status: 'closed', closedAt: nowIso } }
-      );
+      const result = await purgeAndRevokeRooms(db, {
+        creatorId: creator._id,
+        inviteToken: String(body.inviteToken || '').trim(),
+        connectionId: String(body.connectionId || '').trim(),
+        channelId: String(body.channelId || '').trim()
+      });
 
       return json(
         res,
         200,
         {
           ok: true,
-          message: 'Access revoked and QR code removed. You can now generate a fresh Couple Link & QR.'
+          revoked: true,
+          ...result,
+          message: 'Room permanently revoked, messages wiped, and partner disconnected.'
         },
         req
       );
@@ -1386,6 +1770,8 @@ export default async function handler(req, res) {
       const creatorIp = getClientIp(req, body);
       const creatorDeviceId = getRequestDeviceId(req, body);
 
+      const creatorPublicKeyJwk = sanitizePublicJwk(body.creatorPublicKeyJwk);
+
       await db.collection('invites').insertOne({
         inviteToken,
         tokenHash: hashValue(inviteToken),
@@ -1398,6 +1784,7 @@ export default async function handler(req, res) {
         recipientHint,
         creatorCustomName,
         partnerCustomName,
+        creatorPublicKeyJwk,
         themeId,
         emblemStyle,
         status: 'pending',
@@ -1420,6 +1807,7 @@ export default async function handler(req, res) {
           recipientHint,
           creatorCustomName,
           partnerCustomName,
+          creatorPublicKeyJwk,
           themeId,
           emblemStyle,
           status: 'pending',
@@ -1729,6 +2117,8 @@ export default async function handler(req, res) {
         });
       }
 
+      const guestPublicKeyJwk = sanitizePublicJwk(body.guestPublicKeyJwk);
+
       if (connection && connection.status === 'active') {
         if (
           connection.guestDeviceId &&
@@ -1754,7 +2144,11 @@ export default async function handler(req, res) {
               guestDeviceId: connection.guestDeviceId || guestDeviceId || '',
               verificationCode: suppliedOtp,
               channelId,
-              creatorId: connection.creatorId || invite.creatorId || null
+              creatorId: connection.creatorId || invite.creatorId || null,
+              ...(guestPublicKeyJwk ? { guestPublicKeyJwk } : {}),
+              ...(!connection.creatorPublicKeyJwk && invite.creatorPublicKeyJwk
+                ? { creatorPublicKeyJwk: invite.creatorPublicKeyJwk }
+                : {})
             }
           }
         );
@@ -1778,6 +2172,8 @@ export default async function handler(req, res) {
           inviteToken: effectiveInviteToken,
           verificationCode: suppliedOtp,
           channelId,
+          creatorPublicKeyJwk: invite.creatorPublicKeyJwk || null,
+          guestPublicKeyJwk,
           status: 'active',
           createdAt: nowIso,
           approvedAt: nowIso
@@ -1801,11 +2197,13 @@ export default async function handler(req, res) {
           }
         );
 
-        const plainWelcome = `Hau miyaan! ${guestDisplayName} connected to our private 1-on-1 room ♥ Ab baatein shuru karein?`;
+        const plainWelcome = `${guestDisplayName} joined your private E2EE room ♥`;
         let encryptedWelcome = plainWelcome;
         try {
           encryptedWelcome = await encryptChatMessage(plainWelcome, {
-            verificationCode: suppliedOtp
+            verificationCode: suppliedOtp,
+            channelId,
+            senderRole: 'guest'
           });
         } catch {
           encryptedWelcome = plainWelcome;
@@ -1818,11 +2216,11 @@ export default async function handler(req, res) {
           channelId,
           senderRole: 'guest',
           senderName: guestDisplayName,
-          body: plainWelcome,
-          text: plainWelcome,
+          body: encryptedWelcome,
+          text: encryptedWelcome,
           e2eeCiphertext: encryptedWelcome,
           e2ee: true,
-          e2eeAlg: 'AES-256-GCM-PBKDF2',
+          e2eeAlg: 'HKDF-AES-256-GCM',
           keyFingerprint: deriveE2eeFingerprint(suppliedOtp),
           createdAt: nowIso
         });
@@ -1873,6 +2271,9 @@ export default async function handler(req, res) {
     // -------------------------------------------------------------------------
     if ((action === 'guest/me' || action === 'guest/session') && req.method === 'GET') {
       const guestCtx = await getGuestFromRequest(req, db);
+      if (guestCtx?.revoked) {
+        return json(res, 410, { revoked: true, error: guestCtx.error }, req);
+      }
       if (guestCtx?.intrusionBlocked) {
         return json(res, 403, { error: guestCtx.error }, req);
       }
@@ -1899,6 +2300,9 @@ export default async function handler(req, res) {
     if (parts[0] === 'guest' && parts[1] === 'connections' && parts[2] && parts[3]) {
       const rawConnId = parts[2].trim();
       const guestCtx = await getGuestFromRequest(req, db);
+      if (guestCtx?.revoked) {
+        return json(res, 410, { revoked: true, error: guestCtx.error }, req);
+      }
       if (guestCtx?.intrusionBlocked) {
         return json(res, 403, { error: guestCtx.error }, req);
       }
@@ -1913,10 +2317,10 @@ export default async function handler(req, res) {
 
       const connection = guestCtx.connection;
       if (connection.status === 'closed') {
-        return json(res, 401, { error: 'This private room has been closed or revoked.' }, req);
+        return json(res, 410, { revoked: true, error: 'This private room has been closed or revoked.' }, req);
       }
 
-      // Ensure guest token can ONLY access its own bound connectionId!
+      // Ensure guest token can ONLY access its own bound connectionId/channelId!
       if (
         connection._id.toString() !== rawConnId &&
         connection.channelId !== rawConnId
@@ -1930,18 +2334,51 @@ export default async function handler(req, res) {
       }
 
       const connId = connection._id;
+      const roomChannelId = connection.channelId || buildChannelId(connection.inviteToken, connId.toString());
       const subRoute = parts[3];
 
+      // ECDH P-256 Public Key Exchange (Guest publishes public JWK & reads Creator public JWK)
+      if (subRoute === 'keys') {
+        if (req.method === 'POST') {
+          const guestKey = sanitizePublicJwk(body.publicKeyJwk || body.guestPublicKeyJwk);
+          if (guestKey) {
+            await db.collection('connections').updateOne(
+              { _id: connId },
+              { $set: { guestPublicKeyJwk: guestKey } }
+            );
+            connection.guestPublicKeyJwk = guestKey;
+            publishChannelEvent(roomChannelId, {
+              type: 'keys',
+              channelId: roomChannelId,
+              guestPublicKeyJwk: guestKey
+            });
+          }
+        }
+        return json(
+          res,
+          200,
+          {
+            channelId: roomChannelId,
+            creatorPublicKeyJwk: connection.creatorPublicKeyJwk || null,
+            guestPublicKeyJwk: connection.guestPublicKeyJwk || null
+          },
+          req
+        );
+      }
+
       if (subRoute === 'messages') {
+        const channelQuery = {
+          $or: [{ connectionId: connId }, { channelId: roomChannelId }]
+        };
         if (req.method === 'GET') {
           const seenNow = new Date().toISOString();
           await db.collection('messages').updateMany(
-            { connectionId: connId, senderRole: 'creator', seenAt: null },
+            { ...channelQuery, senderRole: 'creator', seenAt: null },
             { $set: { seenAt: seenNow } }
           );
           const list = await db
             .collection('messages')
-            .find({ connectionId: connId })
+            .find(channelQuery)
             .sort({ createdAt: 1 })
             .toArray();
           const formattedMessages = await Promise.all(
@@ -1950,7 +2387,12 @@ export default async function handler(req, res) {
           return json(
             res,
             200,
-            { messages: formattedMessages },
+            {
+              messages: formattedMessages,
+              channelId: roomChannelId,
+              creatorPublicKeyJwk: connection.creatorPublicKeyJwk || null,
+              guestPublicKeyJwk: connection.guestPublicKeyJwk || null
+            },
             req
           );
         }
@@ -1958,80 +2400,77 @@ export default async function handler(req, res) {
           const voiceMeta = body.voiceMeta && body.voiceMeta.dataUrl ? body.voiceMeta : null;
           const photoMeta = body.photoMeta && body.photoMeta.dataUrl ? body.photoMeta : null;
           const rawText = String(body.body || body.text || '').trim();
-          let text =
+          const fallbackText =
             rawText ||
             (voiceMeta ? '🎤 Sent a voice note ♥' : photoMeta ? '📷 Sent a live camera snap ♥' : '');
-          if (!text && !voiceMeta && !photoMeta) {
+          if (!fallbackText && !voiceMeta && !photoMeta) {
             return json(res, 400, { error: 'Write a message or attach a voice/camera note first.' }, req);
           }
-          let e2eeCiphertext = String(body.e2eeCiphertext || '');
-          if (isE2eeCiphertext(text) && connection.verificationCode) {
-            e2eeCiphertext = text;
+
+          // TRUE ZERO-KNOWLEDGE: Never decrypt client AD_E2EE_V2/V1 ciphertext on server!
+          const clientSentCiphertext = isE2eeCiphertext(fallbackText);
+          let storedBody = fallbackText;
+          let e2eeCiphertext = clientSentCiphertext ? fallbackText : String(body.e2eeCiphertext || '');
+          let serverEncryptedAtRest = false;
+          if (!clientSentCiphertext && !e2eeCiphertext && fallbackText && connection.verificationCode) {
             try {
-              const dec = await decryptChatMessage(text, {
-                verificationCode: connection.verificationCode
+              e2eeCiphertext = await encryptChatMessage(fallbackText, {
+                verificationCode: connection.verificationCode,
+                channelId: roomChannelId,
+                senderRole: 'guest'
               });
-              if (dec.verified && !dec.locked && dec.plaintext) {
-                text = dec.plaintext;
-              }
-            } catch {
-              // ignore
-            }
-          } else if (!e2eeCiphertext && text && connection.verificationCode) {
-            try {
-              e2eeCiphertext = await encryptChatMessage(text, {
-                verificationCode: connection.verificationCode
-              });
+              storedBody = e2eeCiphertext;
+              serverEncryptedAtRest = true;
             } catch {
               // ignore
             }
           }
+
           const nowIso = new Date().toISOString();
-          const isEncrypted = Boolean(body.e2ee || e2eeCiphertext || isE2eeCiphertext(rawText));
+          const isEncrypted = Boolean(body.e2ee || e2eeCiphertext || clientSentCiphertext);
           const keyFp =
             body.keyFingerprint ||
             (connection.verificationCode
               ? deriveE2eeFingerprint(connection.verificationCode)
               : '');
+          const e2eeAlg = body.e2eeAlg || (storedBody.startsWith('AD_E2EE_V2:ecdh:') ? 'ECDH-P256-HKDF-SHA256-AES-256-GCM' : 'HKDF-SHA256-AES-256-GCM');
           const inserted = await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
             ownerCreatorId: connection.creatorId ? String(connection.creatorId) : '',
             inviteToken: String(connection.inviteToken || ''),
             senderRole: 'guest',
             senderName: connection.guestDisplayName || 'Meri Jaan',
-            body: text,
-            text,
+            body: storedBody,
+            text: storedBody,
             e2eeCiphertext,
+            serverEncryptedAtRest,
             voiceMeta,
             photoMeta,
             e2ee: isEncrypted,
-            e2eeAlg: body.e2eeAlg || 'AES-256-GCM-PBKDF2',
+            e2eeAlg,
             keyFingerprint: keyFp,
             seenAt: null,
             createdAt: nowIso
           });
-          return json(
-            res,
-            201,
-            {
-              message: {
-                id: inserted.insertedId.toString(),
-                senderRole: 'guest',
-                senderName: connection.guestDisplayName || 'Meri Jaan',
-                body: text,
-                text,
-                e2eeCiphertext,
-                voiceMeta,
-                photoMeta,
-                e2ee: isEncrypted,
-                e2eeAlg: body.e2eeAlg || 'AES-256-GCM-PBKDF2',
-                keyFingerprint: keyFp,
-                seenAt: null,
-                createdAt: nowIso
-              }
-            },
-            req
-          );
+          const msgObj = {
+            id: inserted.insertedId.toString(),
+            channelId: roomChannelId,
+            senderRole: 'guest',
+            senderName: connection.guestDisplayName || 'Meri Jaan',
+            body: storedBody,
+            text: storedBody,
+            e2eeCiphertext,
+            voiceMeta,
+            photoMeta,
+            e2ee: isEncrypted,
+            e2eeAlg,
+            keyFingerprint: keyFp,
+            seenAt: null,
+            createdAt: nowIso
+          };
+          publishChannelEvent(roomChannelId, { type: 'message', channelId: roomChannelId, message: msgObj });
+          return json(res, 201, { message: msgObj }, req);
         }
       }
 
@@ -2188,6 +2627,7 @@ export default async function handler(req, res) {
 
           await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
             senderRole: 'guest',
             senderName,
             body: caption ? `📸 ${caption}` : `📸 Shared a private photo`,
@@ -2220,61 +2660,69 @@ export default async function handler(req, res) {
       // NEVER adopt connections or invites owned by another creatorId!
       if (otpHint.length === 6) {
         const effectiveTokenHint = tokenHint || `otp_${otpHint}`;
-        const existingInvite = await db.collection('invites').findOne({
-          $or: [
-            ...(tokenHint ? [{ inviteToken: tokenHint }] : []),
-            { creatorId: null, verificationCode: otpHint }
-          ]
+        const wasRevoked = await isRoomRevoked(db, {
+          inviteToken: effectiveTokenHint,
+          channelId: buildChannelId(effectiveTokenHint)
         });
-        let belongsToCreator = false;
-        if (!existingInvite) {
-          await db.collection('invites').insertOne({
-            inviteToken: effectiveTokenHint,
-            tokenHash: hashValue(effectiveTokenHint),
-            verificationCode: otpHint,
-            codeHash: hashValue(otpHint),
-            creatorId: creator._id,
-            creatorDisplayName: creator.displayName,
-            recipientHint: url.searchParams.get('hint') || 'Meri Jaan',
-            status: 'pending',
-            createdAt: new Date().toISOString(),
-            expiresAt: new Date(Date.now() + 7 * 86400000).toISOString()
+        if (!wasRevoked) {
+          const existingInvite = await db.collection('invites').findOne({
+            $or: [
+              ...(tokenHint ? [{ inviteToken: tokenHint }] : []),
+              { creatorId: null, verificationCode: otpHint }
+            ]
           });
-          belongsToCreator = true;
-        } else if (!existingInvite.creatorId && verifyOtpMatchesInvite(existingInvite, otpHint)) {
-          await db.collection('invites').updateOne(
-            { _id: existingInvite._id, creatorId: null },
-            {
-              $set: {
-                creatorId: creator._id,
-                ...(tokenHint ? { inviteToken: tokenHint, tokenHash: hashValue(tokenHint) } : {})
-              }
-            }
-          );
-          belongsToCreator = true;
-        } else if (
-          existingInvite.creatorId &&
-          String(existingInvite.creatorId) === String(creator._id) &&
-          verifyOtpMatchesInvite(existingInvite, otpHint)
-        ) {
-          belongsToCreator = true;
-        }
-
-        if (belongsToCreator) {
-          await db.collection('connections').updateMany(
-            {
-              creatorId: null,
+          let belongsToCreator = false;
+          if (!existingInvite) {
+            await db.collection('invites').insertOne({
+              inviteToken: effectiveTokenHint,
+              tokenHash: hashValue(effectiveTokenHint),
               verificationCode: otpHint,
-              status: 'active'
-            },
-            {
-              $set: {
-                creatorId: creator._id,
-                creatorDisplayName: creator.displayName,
-                ...(tokenHint ? { inviteToken: tokenHint } : {})
-              }
+              codeHash: hashValue(otpHint),
+              creatorId: creator._id,
+              creatorDisplayName: creator.displayName,
+              recipientHint: url.searchParams.get('hint') || 'Meri Jaan',
+              status: 'pending',
+              createdAt: new Date().toISOString(),
+              expiresAt: new Date(Date.now() + 7 * 86400000).toISOString()
+            });
+            belongsToCreator = true;
+          } else if (existingInvite.status !== 'revoked') {
+            if (!existingInvite.creatorId && verifyOtpMatchesInvite(existingInvite, otpHint)) {
+              await db.collection('invites').updateOne(
+                { _id: existingInvite._id, creatorId: null },
+                {
+                  $set: {
+                    creatorId: creator._id,
+                    ...(tokenHint ? { inviteToken: tokenHint, tokenHash: hashValue(tokenHint) } : {})
+                  }
+                }
+              );
+              belongsToCreator = true;
+            } else if (
+              existingInvite.creatorId &&
+              String(existingInvite.creatorId) === String(creator._id) &&
+              verifyOtpMatchesInvite(existingInvite, otpHint)
+            ) {
+              belongsToCreator = true;
             }
-          );
+          }
+
+          if (belongsToCreator) {
+            await db.collection('connections').updateMany(
+              {
+                creatorId: null,
+                verificationCode: otpHint,
+                status: 'active'
+              },
+              {
+                $set: {
+                  creatorId: creator._id,
+                  creatorDisplayName: creator.displayName,
+                  ...(tokenHint ? { inviteToken: tokenHint } : {})
+                }
+              }
+            );
+          }
         }
       }
 
@@ -2323,14 +2771,19 @@ export default async function handler(req, res) {
         );
       }
 
-      // Cold-start serverless rehydration when Creator supplies their own verified inviteToken + 6-digit OTP
+      // Cold-start serverless rehydration ONLY if NOT revoked
       if (!connection) {
         const tokenHint = String(url.searchParams.get('inviteToken') || '').trim();
         const otpHint = String(url.searchParams.get('otp') || '')
           .replace(/\D/g, '')
           .slice(0, 6);
         const peerHint = String(url.searchParams.get('peer') || 'Meri Jaan').trim();
-        if (tokenHint && otpHint.length === 6) {
+        const revokedHint = await isRoomRevoked(db, {
+          inviteToken: tokenHint,
+          connectionId: rawConnId,
+          channelId: tokenHint ? buildChannelId(tokenHint, rawConnId) : ''
+        });
+        if (!revokedHint && tokenHint && otpHint.length === 6) {
           const nowIso = new Date().toISOString();
           const newId = isHexObjectId ? new ObjectId(rawConnId) : rawConnId;
           await db.collection('connections').insertOne({
@@ -2350,42 +2803,71 @@ export default async function handler(req, res) {
         }
       }
 
-      if (!connection) {
+      if (!connection || connection.status !== 'active') {
         return json(
           res,
-          404,
-          { error: 'Private connection not found or no longer active.' },
+          410,
+          { revoked: true, error: 'Private connection not found or has been revoked.' },
           req
         );
       }
       const connId = connection._id;
+      const roomChannelId = connection.channelId || buildChannelId(connection.inviteToken, connId.toString());
       const ownerIdStr = String(creator._id);
       const subRoute = parts[2];
 
       if ((subRoute === 'close' || subRoute === 'end') && req.method === 'POST') {
-        const nowIso = new Date().toISOString();
-        await db.collection('connections').updateOne(
-          { _id: connId },
-          { $set: { status: 'closed', closedAt: nowIso } }
+        const result = await purgeAndRevokeRooms(db, {
+          creatorId: creator._id,
+          inviteToken: connection.inviteToken || '',
+          connectionId: connId.toString(),
+          channelId: roomChannelId
+        });
+        return json(res, 200, { ok: true, revoked: true, ...result }, req);
+      }
+
+      // ECDH P-256 Public Key Exchange (Creator publishes public JWK & reads Guest public JWK)
+      if (subRoute === 'keys') {
+        if (req.method === 'POST') {
+          const creatorKey = sanitizePublicJwk(body.publicKeyJwk || body.creatorPublicKeyJwk);
+          if (creatorKey) {
+            await db.collection('connections').updateOne(
+              { _id: connId },
+              { $set: { creatorPublicKeyJwk: creatorKey } }
+            );
+            connection.creatorPublicKeyJwk = creatorKey;
+            publishChannelEvent(roomChannelId, {
+              type: 'keys',
+              channelId: roomChannelId,
+              creatorPublicKeyJwk: creatorKey
+            });
+          }
+        }
+        return json(
+          res,
+          200,
+          {
+            channelId: roomChannelId,
+            creatorPublicKeyJwk: connection.creatorPublicKeyJwk || null,
+            guestPublicKeyJwk: connection.guestPublicKeyJwk || null
+          },
+          req
         );
-        await db.collection('invites').updateMany(
-          { creatorId: creator._id, status: { $in: ['pending', 'active'] } },
-          { $set: { status: 'revoked', revokedAt: nowIso } }
-        );
-        await db.collection('guest_sessions').deleteMany({ connectionId: connId });
-        return json(res, 200, { ok: true }, req);
       }
 
       if (subRoute === 'messages') {
+        const channelQuery = {
+          $or: [{ connectionId: connId }, { channelId: roomChannelId }]
+        };
         if (req.method === 'GET') {
           const seenNow = new Date().toISOString();
           await db.collection('messages').updateMany(
-            { connectionId: connId, senderRole: 'guest', seenAt: null },
+            { ...channelQuery, senderRole: 'guest', seenAt: null },
             { $set: { seenAt: seenNow } }
           );
           const rawList = await db
             .collection('messages')
-            .find({ connectionId: connId })
+            .find(channelQuery)
             .sort({ createdAt: 1 })
             .toArray();
           const list = rawList.filter(
@@ -2397,7 +2879,12 @@ export default async function handler(req, res) {
           return json(
             res,
             200,
-            { messages: formattedMessages },
+            {
+              messages: formattedMessages,
+              channelId: roomChannelId,
+              creatorPublicKeyJwk: connection.creatorPublicKeyJwk || null,
+              guestPublicKeyJwk: connection.guestPublicKeyJwk || null
+            },
             req
           );
         }
@@ -2405,80 +2892,77 @@ export default async function handler(req, res) {
           const voiceMeta = body.voiceMeta && body.voiceMeta.dataUrl ? body.voiceMeta : null;
           const photoMeta = body.photoMeta && body.photoMeta.dataUrl ? body.photoMeta : null;
           const rawText = String(body.body || body.text || '').trim();
-          let text =
+          const fallbackText =
             rawText ||
             (voiceMeta ? '🎤 Sent a voice note ♥' : photoMeta ? '📷 Sent a live camera snap ♥' : '');
-          if (!text && !voiceMeta && !photoMeta) {
+          if (!fallbackText && !voiceMeta && !photoMeta) {
             return json(res, 400, { error: 'Write a message or attach a voice/camera note first.' }, req);
           }
-          let e2eeCiphertext = String(body.e2eeCiphertext || '');
-          if (isE2eeCiphertext(text) && connection.verificationCode) {
-            e2eeCiphertext = text;
+
+          // TRUE ZERO-KNOWLEDGE: Never decrypt client AD_E2EE_V2/V1 ciphertext on server!
+          const clientSentCiphertext = isE2eeCiphertext(fallbackText);
+          let storedBody = fallbackText;
+          let e2eeCiphertext = clientSentCiphertext ? fallbackText : String(body.e2eeCiphertext || '');
+          let serverEncryptedAtRest = false;
+          if (!clientSentCiphertext && !e2eeCiphertext && fallbackText && connection.verificationCode) {
             try {
-              const dec = await decryptChatMessage(text, {
-                verificationCode: connection.verificationCode
+              e2eeCiphertext = await encryptChatMessage(fallbackText, {
+                verificationCode: connection.verificationCode,
+                channelId: roomChannelId,
+                senderRole: 'creator'
               });
-              if (dec.verified && !dec.locked && dec.plaintext) {
-                text = dec.plaintext;
-              }
-            } catch {
-              // ignore
-            }
-          } else if (!e2eeCiphertext && text && connection.verificationCode) {
-            try {
-              e2eeCiphertext = await encryptChatMessage(text, {
-                verificationCode: connection.verificationCode
-              });
+              storedBody = e2eeCiphertext;
+              serverEncryptedAtRest = true;
             } catch {
               // ignore
             }
           }
+
           const nowIso = new Date().toISOString();
-          const isEncrypted = Boolean(body.e2ee || e2eeCiphertext || isE2eeCiphertext(rawText));
+          const isEncrypted = Boolean(body.e2ee || e2eeCiphertext || clientSentCiphertext);
           const keyFp =
             body.keyFingerprint ||
             (connection.verificationCode
               ? deriveE2eeFingerprint(connection.verificationCode)
               : '');
+          const e2eeAlg = body.e2eeAlg || (storedBody.startsWith('AD_E2EE_V2:ecdh:') ? 'ECDH-P256-HKDF-SHA256-AES-256-GCM' : 'HKDF-SHA256-AES-256-GCM');
           const inserted = await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
             ownerCreatorId: ownerIdStr,
             inviteToken: String(connection.inviteToken || ''),
             senderRole: 'creator',
             senderName: creator.displayName,
-            body: text,
-            text,
+            body: storedBody,
+            text: storedBody,
             e2eeCiphertext,
+            serverEncryptedAtRest,
             voiceMeta,
             photoMeta,
             e2ee: isEncrypted,
-            e2eeAlg: body.e2eeAlg || 'AES-256-GCM-PBKDF2',
+            e2eeAlg,
             keyFingerprint: keyFp,
             seenAt: null,
             createdAt: nowIso
           });
-          return json(
-            res,
-            201,
-            {
-              message: {
-                id: inserted.insertedId.toString(),
-                senderRole: 'creator',
-                senderName: creator.displayName,
-                body: text,
-                text,
-                e2eeCiphertext,
-                voiceMeta,
-                photoMeta,
-                e2ee: isEncrypted,
-                e2eeAlg: body.e2eeAlg || 'AES-256-GCM-PBKDF2',
-                keyFingerprint: keyFp,
-                seenAt: null,
-                createdAt: nowIso
-              }
-            },
-            req
-          );
+          const msgObj = {
+            id: inserted.insertedId.toString(),
+            channelId: roomChannelId,
+            senderRole: 'creator',
+            senderName: creator.displayName,
+            body: storedBody,
+            text: storedBody,
+            e2eeCiphertext,
+            voiceMeta,
+            photoMeta,
+            e2ee: isEncrypted,
+            e2eeAlg,
+            keyFingerprint: keyFp,
+            seenAt: null,
+            createdAt: nowIso
+          };
+          publishChannelEvent(roomChannelId, { type: 'message', channelId: roomChannelId, message: msgObj });
+          return json(res, 201, { message: msgObj }, req);
         }
       }
 

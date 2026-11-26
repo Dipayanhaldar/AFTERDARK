@@ -206,3 +206,83 @@ test('verifyGuestSixDigitOtp validates 6-digit OTP format, cryptographic commitm
   assert.equal(linked.connection.verificationCode, otp);
 });
 
+test('AD_E2EE_V2 ECDH P-256 + HKDF-SHA256 + AES-256-GCM encrypts with AAD binding and derives matching 30-digit Safety Numbers', async () => {
+  const {
+    generateEcdhKeyPair,
+    deriveSafetyNumber,
+    encryptChatMessage,
+    decryptChatMessage
+  } = await import('./e2ee-crypto.js');
+
+  const creatorKp = await generateEcdhKeyPair();
+  const guestKp = await generateEcdhKeyPair();
+  const channelId = 'chan_ecdh_test_01';
+  const otp = '819273';
+
+  // Creator and Guest independently compute identical 30-digit Safety Numbers
+  const safetyCreator = await deriveSafetyNumber({
+    creatorPublicKeyJwk: creatorKp.publicKeyJwk,
+    guestPublicKeyJwk: guestKp.publicKeyJwk,
+    verificationCode: otp,
+    channelId
+  });
+  const safetyGuest = await deriveSafetyNumber({
+    creatorPublicKeyJwk: creatorKp.publicKeyJwk,
+    guestPublicKeyJwk: guestKp.publicKeyJwk,
+    verificationCode: otp,
+    channelId
+  });
+  assert.equal(safetyCreator.safetyNumber, safetyGuest.safetyNumber);
+  assert.equal(safetyCreator.fingerprint, safetyGuest.fingerprint);
+  assert.equal(safetyCreator.safetyNumber.replace(/\s+/g, '').length, 30);
+
+  // Creator encrypts using Creator private key + Guest public key + channelId|creator AAD
+  const plaintext = 'Zero-knowledge midnight message with ECDH P-256!';
+  const ciphertext = await encryptChatMessage(plaintext, {
+    verificationCode: otp,
+    channelId,
+    senderRole: 'creator',
+    myPrivateKeyJwk: creatorKp.privateKeyJwk,
+    peerPublicKeyJwk: guestKp.publicKeyJwk
+  });
+  assert.equal(ciphertext.startsWith('AD_E2EE_V2:'), true);
+  assert.equal(ciphertext.includes('midnight'), false);
+
+  // Guest decrypts using Guest private key + Creator public key + matching AAD
+  const decrypted = await decryptChatMessage(ciphertext, {
+    verificationCode: otp,
+    channelId,
+    senderRole: 'creator',
+    myPrivateKeyJwk: guestKp.privateKeyJwk,
+    peerPublicKeyJwk: creatorKp.publicKeyJwk
+  });
+  assert.equal(decrypted.verified, true);
+  assert.equal(decrypted.locked, false);
+  assert.equal(decrypted.plaintext, plaintext);
+  assert.equal(decrypted.algorithm, 'ECDH-P256-HKDF-SHA256-AES-256-GCM');
+
+  // AAD tampering (swapping senderRole or channelId) MUST fail AES-GCM authentication
+  const tamperedRole = await decryptChatMessage(ciphertext, {
+    verificationCode: otp,
+    channelId,
+    senderRole: 'guest',
+    myPrivateKeyJwk: guestKp.privateKeyJwk,
+    peerPublicKeyJwk: creatorKp.publicKeyJwk
+  });
+  assert.equal(tamperedRole.verified, false);
+  assert.equal(tamperedRole.locked, true);
+
+  // MITM third party with different ECDH keypair CANNOT decrypt even if they know the 6-digit OTP!
+  const attackerKp = await generateEcdhKeyPair();
+  const mitmAttempt = await decryptChatMessage(ciphertext, {
+    verificationCode: otp,
+    channelId,
+    senderRole: 'creator',
+    myPrivateKeyJwk: attackerKp.privateKeyJwk,
+    peerPublicKeyJwk: creatorKp.publicKeyJwk
+  });
+  assert.equal(mitmAttempt.verified, false);
+  assert.equal(mitmAttempt.locked, true);
+});
+
+

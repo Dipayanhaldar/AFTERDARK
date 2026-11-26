@@ -1,0 +1,157 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated creator account profile storing isolated PII strictly scoped to the owner UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Authentication UID matching the document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display nickname shown in private rooms.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email address.",
+          "minLength": 3,
+          "maxLength": 160
+        },
+        "photoURL": {
+          "type": "string",
+          "description": "Optional profile avatar URL.",
+          "maxLength": 512
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "displayName", "email", "createdAt", "updatedAt"]
+    },
+    "PrivateRoom": {
+      "title": "PrivateRoom",
+      "description": "Private 1-on-1 zero-knowledge E2EE room metadata owned by an authenticated Firebase user.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Immutable Firebase Auth UID of the room creator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "channelId": {
+          "type": "string",
+          "description": "Deterministic room channel identifier.",
+          "minLength": 4,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "inviteTokenHash": {
+          "type": "string",
+          "description": "SHA-256 hex hash of the invite token (never raw secret).",
+          "minLength": 16,
+          "maxLength": 128
+        },
+        "creatorPublicKeyFingerprint": {
+          "type": "string",
+          "description": "Short fingerprint of the creator ECDH P-256 public key.",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "description": "Room lifecycle state. Once revoked, the room is terminally locked.",
+          "enum": ["pending", "active", "revoked"]
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the room was last updated."
+        }
+      },
+      "required": ["ownerUid", "channelId", "inviteTokenHash", "status", "createdAt", "updatedAt"]
+    },
+    "EncryptedMessage": {
+      "title": "EncryptedMessage",
+      "description": "Zero-knowledge end-to-end encrypted message envelope (ECDH P-256 + HKDF-SHA256 + AES-256-GCM).",
+      "type": "object",
+      "properties": {
+        "senderUid": {
+          "type": "string",
+          "description": "Authenticated Firebase UID of the message sender.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "senderRole": {
+          "type": "string",
+          "description": "Role of the message author inside the room.",
+          "enum": ["creator", "guest"]
+        },
+        "ciphertext": {
+          "type": "string",
+          "description": "Opaque AD_E2EE_V2 ciphertext envelope.",
+          "minLength": 12,
+          "maxLength": 8192
+        },
+        "e2eeAlg": {
+          "type": "string",
+          "description": "Cryptographic suite identifier.",
+          "enum": ["ECDH-P256-HKDF-AES-256-GCM", "AES-256-GCM-PBKDF2"]
+        },
+        "keyFingerprint": {
+          "type": "string",
+          "description": "Human-verifiable Safety Number fingerprint.",
+          "minLength": 4,
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the message was created."
+        }
+      },
+      "required": ["senderUid", "senderRole", "ciphertext", "e2eeAlg", "keyFingerprint", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Owner-isolated authenticated user profile containing email PII."
+    },
+    "/rooms/{roomId}": {
+      "schema": {
+        "$ref": "#/entities/PrivateRoom"
+      },
+      "description": "Creator-owned private 1-on-1 room metadata with terminal revocation locking."
+    },
+    "/rooms/{roomId}/messages/{messageId}": {
+      "schema": {
+        "$ref": "#/entities/EncryptedMessage"
+      },
+      "description": "Zero-knowledge encrypted messages gated by parent room ownership and active status."
+    }
+  }
+}

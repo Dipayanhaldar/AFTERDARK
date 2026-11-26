@@ -13,7 +13,6 @@ import {
   InChatBrandPromoCard,
   IncomingMessageToast,
   ChatMediaInputActions,
-  FlipkartBrandQuickStrip,
   GoogleSignInButton,
   FlirtyHumanVerificationModal
 } from './commerce-catalog';
@@ -31,13 +30,18 @@ import {
   enableSingleDevicePartnerTestMode,
   isSingleDevicePartnerTestMode,
   isCurrentDeviceTheLinkGenerator,
+  getOrCreateRoomKeyPair,
+  clearAllRoomE2eeKeys,
+  saveSessionE2eeContext,
   resilientApiRequest,
   verifyGuestSixDigitOtp,
+  subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
 import { signInWithGoogleAccount } from './google-auth';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
+import { E2eeSafetyModal } from './E2eeSafetyModal';
 import './style.css';
 
 purgeStaleServiceWorkers();
@@ -221,6 +225,8 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
 
   // Hidden tool drawers inside chat so the UI is clean and uncluttered
   const [activeDrawer, setActiveDrawer] = useState('none'); // 'none' | 'photos' | 'calendar' | 'flirt' | 'rooftop3d' | 'store' | 'treasure'
+  const [showExtrasMenu, setShowExtrasMenu] = useState(false);
+  const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
   const [activeBrandId, setActiveBrandId] = useState('flipkart_minutes');
   const [userCity, setUserCity] = useState('Hyderabad');
@@ -228,12 +234,12 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
   const [incomingToast, setIncomingToast] = useState(null);
   const [aiInsight, setAiInsight] = useState(null);
   const [elapsedChatMinutes, setElapsedChatMinutes] = useState(0);
-  const [treasurePromptDismissed, setTreasurePromptDismissed] = useState(false);
   const chatStartTimeRef = useRef(Date.now());
   const lastSeenMsgIdRef = useRef(null);
   const initializedMsgStreamRef = useRef(false);
   const seenByPartnerIdsRef = useRef(new Set());
   const lastAnalyzedCountRef = useRef(0);
+  const ecdhPublishedConnRef = useRef('');
 
   useEffect(() => {
     if (stage !== 'chat' || !connection) return undefined;
@@ -286,6 +292,29 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
     return resilientApiRequest(path, options, activeGuestToken, urlContext);
   }
 
+  function handleRoomRevoked(reason = 'Your partner revoked access and closed this private room.') {
+    try {
+      localStorage.removeItem(storageKey);
+      if (connection?.inviteToken) {
+        localStorage.removeItem(`${GUEST_TOKEN_PREFIX}${connection.inviteToken}`);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    clearAllRoomE2eeKeys();
+    ecdhPublishedConnRef.current = '';
+    setGuestToken('');
+    setConnection(null);
+    setMessages([]);
+    setPhotos([]);
+    setIncomingToast(null);
+    setActiveDrawer('none');
+    setShowExtrasMenu(false);
+    setShowSafetyModal(false);
+    setRevokedError(reason);
+    setStage('otp-gate');
+  }
+
   async function loadGuestSession(activeGuestToken = guestToken, knownConnection = connection) {
     if (!activeGuestToken && !knownConnection) return false;
     try {
@@ -325,7 +354,17 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       setPhotos((prev) => mergePhotosStable(prev, photoData.photos || []));
       setStage('chat');
       return true;
-    } catch {
+    } catch (err) {
+      if (
+        err?.revoked ||
+        err?.status === 410 ||
+        err?.status === 401 ||
+        String(err?.message || '').toLowerCase().includes('revoked')
+      ) {
+        handleRoomRevoked(
+          err?.message || 'Your partner revoked access and closed this private room.'
+        );
+      }
       return false;
     }
   }
@@ -479,24 +518,85 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
           }
         }
       } catch (err) {
-        if (String(err.message || '').toLowerCase().includes('revoked')) {
-          setRevokedError('Your partner revoked access and closed this private room.');
-          setConnection(null);
-          setStage('otp-gate');
+        if (
+          err?.revoked ||
+          err?.status === 410 ||
+          err?.status === 401 ||
+          String(err?.message || '').toLowerCase().includes('revoked')
+        ) {
+          handleRoomRevoked('Your partner revoked access and closed this private room.');
         }
       } finally {
         pollInFlight = false;
       }
     };
 
+    // Publish guest ECDH P-256 public key and pull creator key
+    let cancelled = false;
+    const channelScope = connection.channelId || connection.inviteToken || connection.id;
+    if (ecdhPublishedConnRef.current !== connection.id && guestToken) {
+      ecdhPublishedConnRef.current = connection.id;
+      (async () => {
+        try {
+          const kp = await getOrCreateRoomKeyPair(`guest:${channelScope}`);
+          if (cancelled || !kp?.publicKeyJwk) return;
+          const res = await api(
+            `/guest/connections/${connection.id}/keys`,
+            {
+              method: 'POST',
+              body: JSON.stringify({ publicKeyJwk: kp.publicKeyJwk })
+            },
+            guestToken
+          );
+          if (cancelled) return;
+          const seed = {
+            verificationCode: connection.verificationCode || verificationCode || '',
+            channelId: res?.channelId || connection.channelId || '',
+            creatorPublicKeyJwk: res?.creatorPublicKeyJwk || connection.creatorPublicKeyJwk || null,
+            guestPublicKeyJwk: res?.guestPublicKeyJwk || kp.publicKeyJwk,
+            peerPublicKeyJwk: res?.creatorPublicKeyJwk || connection.creatorPublicKeyJwk || null,
+            locked: false
+          };
+          saveSessionE2eeContext(connection.id, seed);
+          if (connection.inviteToken) {
+            saveSessionE2eeContext(connection.inviteToken, seed);
+          }
+          if (seed.channelId) {
+            saveSessionE2eeContext(seed.channelId, seed);
+          }
+        } catch {
+          // Will retry on next refresh
+        }
+      })();
+    }
+
+    const unsubscribeSse = subscribeChannelLiveEvents({
+      channelId: connection.channelId || '',
+      token: guestToken,
+      role: 'guest',
+      apiOrigin: urlContext.apiOrigin || '',
+      onEvent: (evt) => {
+        if (!evt || typeof evt !== 'object') return;
+        if (evt.type === 'revoked') {
+          handleRoomRevoked('Your partner revoked access and closed this private room.');
+          return;
+        }
+        if (evt.type === 'message' || evt.type === 'keys') {
+          refresh();
+        }
+      }
+    });
+
     const pollMs = getAdaptivePollIntervalMs(2200, stage === 'chat' && Boolean(connection?.id));
     const interval = setInterval(refresh, pollMs);
     const unsubscribe = subscribeToCoupleSync(refresh);
     return () => {
+      cancelled = true;
       clearInterval(interval);
       unsubscribe();
+      unsubscribeSse();
     };
-  }, [stage, guestToken, connection?.id]);
+  }, [stage, guestToken, connection?.id, connection?.channelId]);
 
   async function handleGoogleQuickFill() {
     clearFeedback();
@@ -538,6 +638,9 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
     setBusy(true);
     try {
       const targetToken = inviteToken || 'otp-direct';
+      const preScope = `guest:chan_${String(targetToken).replace(/[^a-zA-Z0-9]/g, '').slice(0, 14)}`;
+      const kp = await getOrCreateRoomKeyPair(preScope).catch(() => null);
+
       const data = await verifyGuestSixDigitOtp({
         inviteToken: targetToken,
         verificationCode: normalizedCode,
@@ -549,6 +652,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
         creatorDeviceId: urlContext.cdev || '',
         creatorIp: urlContext.cip || '',
         allowSameDeviceTest: isSingleDevicePartnerTestMode(),
+        guestPublicKeyJwk: kp?.publicKeyJwk || null,
         urlContext
       });
 
@@ -564,13 +668,17 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       setConnection(data.connection);
       setStage('chat');
       setBanner(
-        `🔒 Connected privately with ${
-          data.connection?.creatorDisplayName || 'your partner / bestie'
-        } ♥`
+        `Connected privately with ${
+          data.connection?.creatorDisplayName || 'your partner'
+        }.`
       );
       await loadGuestSession(issuedToken, data.connection);
     } catch (err) {
-      setError(err.message || 'Invalid OTP. Please check the 6-digit OTP with your partner.');
+      if (err?.revoked || err?.status === 410 || String(err?.message || '').toLowerCase().includes('revoked')) {
+        handleRoomRevoked(err.message || 'This QR code / invite link was revoked by your partner.');
+      } else {
+        setError(err.message || 'Invalid OTP. Please check the 6-digit OTP with your partner.');
+      }
     } finally {
       setBusy(false);
     }
@@ -597,7 +705,11 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 80);
     } catch (err) {
-      setError(err.message);
+      if (err?.revoked || err?.status === 410 || err?.status === 401) {
+        handleRoomRevoked(err.message || 'Your partner revoked access and closed this private room.');
+      } else {
+        setError(err.message);
+      }
     }
   }
 
@@ -864,28 +976,21 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
             <svg
               className="ad-logo-moon-glyph"
               viewBox="0 0 24 24"
-              width="22"
-              height="22"
+              width="20"
+              height="20"
               fill="currentColor"
               aria-hidden="true"
             >
               <path d="M14.8 3.2C9.7 3.2 5.6 7.3 5.6 12.4C5.6 17.5 9.7 21.6 14.8 21.6C16.7 21.6 18.4 21 19.9 20C18.8 20.4 17.7 20.5 16.5 20.4C11.9 20.1 8.3 16.2 8.5 11.5C8.6 7.4 11.7 4 15.6 3.3C15.4 3.2 15.1 3.2 14.8 3.2Z" />
             </svg>
           </span>
-          <div className="guest-brand-text">
-            <p className="ad-brand-title guest-brand-name">AFTERDARK</p>
-            <p className="ad-brand-subtitle guest-brand-sub">
-              Private 1-on-1 Couple &amp; Bestie Room · Instant QR &amp; Passcode ♥
-            </p>
-          </div>
+          <p className="ad-brand-title guest-brand-name">AFTERDARK</p>
         </div>
 
         <nav className="ad-nav guest-topbar-actions" aria-label="Guest Room Actions">
           {stage === 'chat' && connection && (
             <div className="ad-user-chip">
-              <span>
-                ● Live with {connection.creatorDisplayName} ♥
-              </span>
+              <span>● {connection.creatorDisplayName}</span>
             </div>
           )}
           <button
@@ -899,37 +1004,8 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
               }
             }}
           >
-            👑 Creator / Host Dashboard
+            Host Dashboard
           </button>
-          <button
-            type="button"
-            className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'store' ? 'active' : ''}`}
-            onClick={() => {
-              setActiveBrandId('flipkart_minutes');
-              setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
-            }}
-            style={{
-              background: 'linear-gradient(135deg, rgba(40, 116, 240, 0.28), rgba(255, 214, 0, 0.22))',
-              borderColor: 'rgba(255, 214, 0, 0.55)',
-              color: '#fef08a'
-            }}
-          >
-            ⚡ Flipkart Minutes &amp; Brands ({userCity})
-          </button>
-          <a
-            href="https://www.flipkart.com/search?q=couple+gift+hamper+chocolates"
-            target="_blank"
-            rel="noopener noreferrer"
-            className="ad-tool-btn guest-tool-btn"
-            style={{
-              textDecoration: 'none',
-              background: 'rgba(40, 116, 240, 0.22)',
-              borderColor: 'rgba(96, 165, 250, 0.5)',
-              color: '#bfdbfe'
-            }}
-          >
-            🛒 Flipkart Official ↗
-          </a>
         </nav>
       </header>
 
@@ -1024,61 +1100,32 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
             </div>
           </section>
         ) : stage !== 'chat' || !connection ? (
-          /* CASE 2: APK-Crafted 2-Column Hero + 6-Digit OTP Gate */
+          /* CASE 2: Clean 2-Column Hero + 6-Digit OTP Gate */
           <section className="ad-hero guest-apk-hero">
             <div className="ad-hero-copy">
-              <div className="ad-pill-row guest-pill-row">
-                <span className="ad-pill guest-pill">
-                  💌 PRIVATE INVITE FROM {(invitePreview?.creatorDisplayName || 'YOUR PARTNER').toUpperCase()}
-                </span>
-                <span className="ad-pill guest-pill">🔐 NO LOGIN REQUIRED</span>
-                <span className="ad-pill guest-pill">🛡️ E2EE LOCKED 1-ON-1 ROOM</span>
-              </div>
-
+              <span className="ad-tag">
+                PRIVATE 1-ON-1 INVITE · END-TO-END ENCRYPTED
+              </span>
               <h1 className="guest-hero-title">
-                Hey {invitePreview?.recipientHint || 'Meri Jaan'}! <br />
-                <span>
-                  {invitePreview?.creatorDisplayName || 'Your Partner'} invited you to a private 1-on-1 room ♥
-                </span>
+                Join {invitePreview?.creatorDisplayName || 'Your Partner'} <br />
+                <span>in a Private Encrypted Room.</span>
               </h1>
-
               <p className="ad-lead guest-hero-lead">
-                Crafted for both <strong>romantic couples &amp; best friends (boy–girl duos)</strong>. Confirm your consent and enter the{' '}
-                <strong>6-digit passcode</strong> shown on{' '}
-                {invitePreview?.creatorDisplayName || 'your partner'}&apos;s screen to unlock instant encrypted chat, voice notes, live snaps, and date planning.
+                Enter your nickname and the 6-digit passcode shared by{' '}
+                {invitePreview?.creatorDisplayName || 'your partner'}. No account required — your
+                room is secured with ECDH P-256 + AES-256-GCM.
               </p>
-
-              <div className="ad-stat-grid">
-                <div>
-                  <small>Private Couple &amp; Bestie Pass</small>
-                  <strong>
-                    {invitePreview?.creatorDisplayName || 'Your Partner'} ♥{' '}
-                    {guestName || invitePreview?.recipientHint || 'You'}
-                  </strong>
-                </div>
-                <div>
-                  <small>Instant Passcode Pairing</small>
-                  <strong>Enter 6-Digit OTP → Live Voice, Snaps &amp; Chat</strong>
-                </div>
-              </div>
             </div>
 
             <div className="ad-card guest-otp-card">
-              <div className="ad-pill-row" style={{ marginBottom: '10px' }}>
-                <span className="ad-tag" style={{ marginBottom: 0 }}>
-                  STEP 1 · INSTANT PASSCODE VERIFICATION
-                </span>
-                {inviteToken ? (
-                  <span className="ad-pill guest-pill">● HOST SESSION READY</span>
-                ) : (
-                  <span className="ad-pill guest-pill">● DIRECT 6-DIGIT OTP ENTRY</span>
-                )}
-              </div>
+              <span className="ad-tag">
+                {inviteToken ? 'PRIVATE INVITE READY' : 'ENTER 6-DIGIT PASSCODE'}
+              </span>
 
-              <h2>Enter Your 6-Digit Couple OTP</h2>
+              <h2>Enter 6-Digit Passcode</h2>
               <p className="ad-muted">
                 Enter your nickname and the 6-digit code shared by{' '}
-                {invitePreview?.creatorDisplayName || 'your partner'}, or quick-fill with Google.
+                {invitePreview?.creatorDisplayName || 'your partner'}.
               </p>
 
               <div style={{ margin: '10px 0 14px' }}>
@@ -1189,115 +1236,122 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
             </div>
           </section>
         ) : (
-          /* CASE 3: Verified -> APK-Crafted Focused Private Chat */
+          /* CASE 3: Verified -> Focused, Calm Private Chat */
           <section className="ad-section">
             <div className="ad-card ad-focused-chat-shell guest-card guest-focused-chat">
-              <div className="ad-chat-header guest-chat-head">
-                <div>
-                  <span className="ad-tag guest-tag">
-                    ● PRIVATE 1-ON-1 ROOM · LIVE CONNECTION
+              <div className="ad-chat-header ad-chat-header-clean guest-chat-head">
+                <div className="ad-chat-title-group">
+                  <h2>{connection.creatorDisplayName}</h2>
+                  <span className="ad-chat-live-meta">
+                    ● Live 1-on-1 · End-to-End Encrypted
                   </span>
-                  <h2>
-                    {connection.guestDisplayName || 'You'} &amp; {connection.creatorDisplayName} ♥
-                  </h2>
                 </div>
 
-                <div className="ad-chat-toolbar guest-chat-toolbar">
+                <div className="ad-chat-compact-actions">
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'treasure' ? 'active' : ''}`}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === 'treasure' ? 'none' : 'treasure'))
-                    }
-                    style={{
-                      borderColor:
-                        elapsedChatMinutes >= 10
-                          ? 'rgba(251, 191, 36, 0.75)'
-                          : 'rgba(167, 139, 250, 0.45)',
-                      background:
-                        elapsedChatMinutes >= 10 ? 'rgba(251, 191, 36, 0.16)' : undefined
-                    }}
+                    className="ad-tool-btn ad-e2ee-shield-btn"
+                    onClick={() => setShowSafetyModal(true)}
+                    title="Verify ECDH P-256 End-to-End Encryption Safety Number"
                   >
-                    🗺️ {elapsedChatMinutes >= 10 ? 'Treasure Hunt Unlocked!' : 'Treasure Hunt & Tasks'}
+                    🔒 E2EE
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'store' ? 'active' : ''}`}
+                    className={`ad-tool-btn ${showExtrasMenu || activeDrawer !== 'none' ? 'active' : ''}`}
+                    onClick={() => setShowExtrasMenu((prev) => !prev)}
+                    aria-expanded={showExtrasMenu}
+                  >
+                    Extras {showExtrasMenu ? '▴' : '▾'}
+                  </button>
+                </div>
+              </div>
+
+              {showExtrasMenu && (
+                <div className="ad-extras-menu" role="menu">
+                  <button
+                    type="button"
+                    className={`ad-extras-item ${activeDrawer === 'photos' ? 'active' : ''}`}
                     onClick={() => {
-                      setActiveBrandId('flipkart_minutes');
-                      setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                      setActiveDrawer((prev) => (prev === 'photos' ? 'none' : 'photos'));
+                      setShowExtrasMenu(false);
                     }}
-                  >
-                    ⚡ Flipkart &amp; Brand Store ({userCity === 'Patna' ? 'Patna/Bihar' : userCity})
-                  </button>
-                  <a
-                    href="https://www.flipkart.com/search?q=couple+gift+hamper+chocolates"
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="ad-tool-btn guest-tool-btn"
-                    style={{
-                      textDecoration: 'none',
-                      borderColor: 'rgba(255, 214, 0, 0.55)',
-                      color: '#fef08a'
-                    }}
-                  >
-                    🛒 Flipkart Redirect ↗
-                  </a>
-                  <button
-                    type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'photos' ? 'active' : ''}`}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === 'photos' ? 'none' : 'photos'))
-                    }
                   >
                     📸 Photos ({photos.length})
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'calendar' ? 'active' : ''}`}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === 'calendar' ? 'none' : 'calendar'))
-                    }
+                    className={`ad-extras-item ${activeDrawer === 'calendar' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveDrawer((prev) => (prev === 'calendar' ? 'none' : 'calendar'));
+                      setShowExtrasMenu(false);
+                    }}
                   >
-                    🕯️ Plan Outing / Date
+                    🕯️ Plan Date
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'rooftop3d' ? 'active' : ''}`}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === 'rooftop3d' ? 'none' : 'rooftop3d'))
-                    }
+                    className={`ad-extras-item ${activeDrawer === 'store' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveBrandId('flipkart_minutes');
+                      setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                      setShowExtrasMenu(false);
+                    }}
+                  >
+                    🛍️ Offers &amp; Cafes
+                  </button>
+                  <button
+                    type="button"
+                    className={`ad-extras-item ${activeDrawer === 'flirt' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveDrawer((prev) => (prev === 'flirt' ? 'none' : 'flirt'));
+                      setShowExtrasMenu(false);
+                    }}
+                  >
+                    💬 Flirt Lines
+                  </button>
+                  <button
+                    type="button"
+                    className={`ad-extras-item ${activeDrawer === 'rooftop3d' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveDrawer((prev) => (prev === 'rooftop3d' ? 'none' : 'rooftop3d'));
+                      setShowExtrasMenu(false);
+                    }}
                   >
                     🌙 3D Rooftop
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${activeDrawer === 'flirt' ? 'active' : ''}`}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === 'flirt' ? 'none' : 'flirt'))
-                    }
+                    className={`ad-extras-item ${activeDrawer === 'treasure' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveDrawer((prev) => (prev === 'treasure' ? 'none' : 'treasure'));
+                      setShowExtrasMenu(false);
+                    }}
                   >
-                    💬 Fun &amp; Flirt Lines
+                    🗺️ Treasure Hunt
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn guest-tool-btn ${soundEnabled ? 'active' : ''}`}
+                    className={`ad-extras-item ${soundEnabled ? 'active' : ''}`}
                     onClick={() => {
                       const next = !soundEnabled;
                       setSoundEnabled(next);
                       if (next) playIncomingMessageSound(true, 'guest');
                     }}
-                    title="Toggle incoming message chime sound"
                   >
-                    {soundEnabled ? '🔔 Sound: ON' : '🔇 Sound: OFF'}
+                    {soundEnabled ? '🔔 Sound: On' : '🔇 Sound: Off'}
                   </button>
                 </div>
-              </div>
+              )}
 
-              {/* SAME-THEME FLIPKART OFFICIAL REDIRECT & BUILT-IN BRAND QUICK BAR */}
-              <FlipkartBrandQuickStrip
-                userCity={userCity}
-                onOpenBrandDrawer={handleOpenBrandDrawer}
+              <E2eeSafetyModal
+                open={showSafetyModal}
+                onClose={() => setShowSafetyModal(false)}
+                inviteToken={connection.inviteToken || inviteToken || ''}
+                connectionId={connection.id}
+                channelId={connection.channelId || ''}
+                partnerName={connection.creatorDisplayName}
+                onPassphraseUpdated={() => loadGuestSession(guestToken, connection)}
               />
 
               {/* COLLAPSIBLE DRAWER 1: SEND & SAVE PHOTOS */}
@@ -1523,54 +1577,6 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 }}
               />
 
-              {/* 10-Minute Milestone Auto-Suggestion Banner */}
-              {(elapsedChatMinutes >= 10 || messages.length >= 12) &&
-                !treasurePromptDismissed &&
-                activeDrawer !== 'treasure' && (
-                  <div
-                    style={{
-                      margin: '6px 0 10px',
-                      padding: '10px 14px',
-                      borderRadius: '14px',
-                      background:
-                        'linear-gradient(135deg, rgba(251, 191, 36, 0.16), rgba(244, 63, 94, 0.16))',
-                      border: '1px solid rgba(251, 191, 36, 0.45)',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: '10px',
-                      flexWrap: 'wrap'
-                    }}
-                  >
-                    <span style={{ fontSize: '0.82rem', color: '#fef3c7' }}>
-                      🗺️ <strong>10+ Min Vibe Milestone!</strong> Unlock your live{' '}
-                      <strong>{userCity} Treasure Hunt &amp; Secret Duo Task</strong> (for couples &amp; best friends).
-                    </span>
-                    <div style={{ display: 'flex', gap: '6px' }}>
-                      <button
-                        type="button"
-                        className="ad-tool-btn guest-tool-btn"
-                        style={{
-                          background: 'linear-gradient(135deg, #f59e0b, #ec4899)',
-                          color: '#fff',
-                          border: 'none',
-                          fontWeight: 700
-                        }}
-                        onClick={() => setActiveDrawer('treasure')}
-                      >
-                        🎯 Play {userCity} Treasure Hunt
-                      </button>
-                      <button
-                        type="button"
-                        className="ad-btn-close"
-                        onClick={() => setTreasurePromptDismissed(true)}
-                      >
-                        ✕
-                      </button>
-                    </div>
-                  </div>
-                )}
-
               {/* CENTERED PRIVATE MODAL: ONE-SIDED PARTNER CHECKOUT & LOCAL CAFE DISCOVERY */}
               <InlineCommerceDrawer
                 open={activeDrawer === 'store'}
@@ -1641,27 +1647,6 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 )}
                 <div ref={chatEndRef} />
               </div>
-
-              {aiInsight?.suggestedFlirtReply && (
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: '8px',
-                    padding: '4px 10px',
-                    fontSize: '0.75rem'
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="ad-flirt-chip"
-                    onClick={() => handleSendQuickFlirt(aiInsight.suggestedFlirtReply)}
-                    title="Tap to send Hinglish flirt reply"
-                  >
-                    ✨ {aiInsight.suggestedFlirtReply}
-                  </button>
-                </div>
-              )}
 
               <form className="ad-chat-input guest-chat-form" onSubmit={sendMessage}>
                 <ChatMediaInputActions

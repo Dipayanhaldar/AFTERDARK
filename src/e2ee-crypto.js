@@ -1,22 +1,27 @@
 /**
- * AFTERDARK — End-to-End Encryption (E2EE) & Zero-Knowledge Guest Link Cryptography
+ * AFTERDARK — Zero-Knowledge End-to-End Encryption Engine (AD_E2EE_V2)
  *
- * Security Guarantees:
- * 1. Guest-specific access links (`?invite=<token>&k=ad1_<hash>`) NEVER contain the 6-digit OTP
- *    or decryption key. `k` is a one-way salted SHA-256 cryptographic commitment.
- * 2. All chat messages, captions, and date notes are encrypted client-side using authenticated
- *    AES-256-GCM (`AD_E2EE_V1:<iv_b64url>:<ciphertext_and_tag_b64url>`) with a 256-bit key
- *    derived via PBKDF2-HMAC-SHA256 (50,000 iterations) from the 6-digit OTP + optional E2EE passphrase.
- * 3. Even if an attacker or third party obtains the guest-specific access link (`?invite=...`)
- *    or inspects server storage, the message history remains unreadable ciphertext without the
- *    verified 6-digit OTP (and optional custom E2EE passphrase).
+ * 100% Free Native Web Crypto API (`crypto.subtle`) — Zero Paid KMS or External Services:
+ * 1. Asymmetric Key Agreement: Ephemeral ECDH P-256 keypair generated on each device per room.
+ *    Only public JWK coordinates `{ kty, crv, x, y }` are relayed through the server; private keys
+ *    never leave the user's device.
+ * 2. Hybrid Key Derivation (HKDF-SHA256): Combines the ECDH P-256 shared secret (when peer key
+ *    is exchanged) + verified 6-digit OTP + optional custom E2EE passphrase + per-message random
+ *    128-bit salt to derive a fresh, single-use 256-bit AES-GCM key per message.
+ * 3. Authenticated Encryption with Associated Data (AES-256-GCM + AAD): Binds every ciphertext
+ *    to `channelId|senderRole` so messages cannot be tampered with, spoofed, or replayed across rooms.
+ * 4. True Zero-Knowledge Relay: Ciphertext (`AD_E2EE_V2:<mode>:<salt>:<iv>:<ct>`) is produced
+ *    exclusively on the sender device and decrypted exclusively on the recipient device. The server
+ *    never decrypts or stores plaintext.
+ * 5. Human-Verifiable Safety Number: Deterministic 16-char fingerprint + 30-digit safety blocks
+ *    computed from both ECDH public keys + OTP so partners can verify zero MITM.
  */
 
-const E2EE_PREFIX = 'AD_E2EE_V1:';
+const E2EE_V2_PREFIX = 'AD_E2EE_V2:';
+const E2EE_V1_PREFIX = 'AD_E2EE_V1:';
 const E2EE_STORAGE_PREFIX = 'afterdark_e2ee_ctx_v1_';
 const PBKDF2_ITERATIONS = 50000;
 
-// Pure synchronous FIPS 180-4 SHA-256 implementation for instant commitment hashing & fingerprints
 const SHA256_K = new Uint32Array([
   0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
   0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
@@ -158,10 +163,6 @@ function base64UrlToBytes(b64u) {
   return new Uint8Array(Buffer.from(padded, 'base64'));
 }
 
-/**
- * Generates a ONE-WAY cryptographic commitment signature (`ad1_<32_hex>`) for the Guest URL.
- * Unlike base64 encoding, this CANNOT be reversed to extract the 6-digit OTP from the link!
- */
 export function encodeOtpSignature(otp, inviteToken = '') {
   const cleanOtp = String(otp || '').replace(/\D/g, '').slice(0, 6);
   if (cleanOtp.length !== 6) return '';
@@ -170,9 +171,6 @@ export function encodeOtpSignature(otp, inviteToken = '') {
   return `ad1_${digest.slice(0, 32)}`;
 }
 
-/**
- * Verifies a guest-entered 6-digit OTP against the URL's one-way commitment signature (`ad1_...`).
- */
 export function verifyOtpSignature(suppliedOtp, inviteToken = '', signature = '') {
   const cleanOtp = String(suppliedOtp || '').replace(/\D/g, '').slice(0, 6);
   const sig = String(signature || '').trim();
@@ -185,7 +183,6 @@ export function verifyOtpSignature(suppliedOtp, inviteToken = '', signature = ''
     return expectedGlobal === sig;
   }
 
-  // Legacy fallback only if an older `ad:` base64 signature was scanned
   try {
     const raw =
       typeof atob === 'function'
@@ -200,74 +197,319 @@ export function verifyOtpSignature(suppliedOtp, inviteToken = '', signature = ''
   return false;
 }
 
+export function isE2eeCiphertext(value) {
+  return (
+    typeof value === 'string' &&
+    (value.startsWith(E2EE_V2_PREFIX) || value.startsWith(E2EE_V1_PREFIX))
+  );
+}
+
+export function isE2eeV2Ciphertext(value) {
+  return typeof value === 'string' && value.startsWith(E2EE_V2_PREFIX);
+}
+
+// =========================================================================
+// ECDH P-256 ASYMMETRIC KEY AGREEMENT (100% FREE NATIVE WEB CRYPTO)
+// =========================================================================
+const ecdhRoomKeyCache = new Map();
+const ecdhSharedSecretCache = new Map();
+const derivedV1KeyCache = new Map();
+
+function sanitizePublicJwk(jwk) {
+  if (!jwk || typeof jwk !== 'object') return null;
+  if (jwk.kty !== 'EC' || jwk.crv !== 'P-256' || !jwk.x || !jwk.y) return null;
+  return {
+    kty: 'EC',
+    crv: 'P-256',
+    x: String(jwk.x),
+    y: String(jwk.y),
+    ext: true
+  };
+}
+
+export async function generateEcdhKeyPair() {
+  const subtle = globalThis.crypto?.subtle;
+  if (!subtle) {
+    throw new Error('Web Crypto API (crypto.subtle) is required for ECDH P-256.');
+  }
+  const keyPair = await subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits']
+  );
+  const publicJwk = sanitizePublicJwk(await subtle.exportKey('jwk', keyPair.publicKey));
+  const privateJwk = await subtle.exportKey('jwk', keyPair.privateKey);
+  return {
+    publicKey: keyPair.publicKey,
+    privateKey: keyPair.privateKey,
+    publicJwk,
+    privateJwk,
+    publicKeyJwk: publicJwk,
+    privateKeyJwk: privateJwk
+  };
+}
+
+export async function getOrCreateRoomKeyPair(scopeKey = 'default') {
+  const cleanScope = String(scopeKey || 'default').trim();
+  if (ecdhRoomKeyCache.has(cleanScope)) {
+    return ecdhRoomKeyCache.get(cleanScope);
+  }
+
+  const storageKey = `afterdark_ecdh_kp_v2_${cleanScope}`;
+  if (typeof window !== 'undefined' && globalThis.crypto?.subtle) {
+    try {
+      const saved = sessionStorage.getItem(storageKey) || localStorage.getItem(storageKey);
+      if (saved) {
+        const parsed = JSON.parse(saved);
+        if (parsed?.publicJwk && parsed?.privateJwk) {
+          const publicKey = await globalThis.crypto.subtle.importKey(
+            'jwk',
+            sanitizePublicJwk(parsed.publicJwk),
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            []
+          );
+          const privateKey = await globalThis.crypto.subtle.importKey(
+            'jwk',
+            parsed.privateJwk,
+            { name: 'ECDH', namedCurve: 'P-256' },
+            true,
+            ['deriveBits']
+          );
+          const cleanPub = sanitizePublicJwk(parsed.publicJwk);
+          const entry = {
+            publicKey,
+            privateKey,
+            publicJwk: cleanPub,
+            privateJwk: parsed.privateJwk,
+            publicKeyJwk: cleanPub,
+            privateKeyJwk: parsed.privateJwk
+          };
+          ecdhRoomKeyCache.set(cleanScope, entry);
+          return entry;
+        }
+      }
+    } catch {
+      // Regenerate fresh keypair if stored key is corrupted
+    }
+  }
+
+  const fresh = await generateEcdhKeyPair();
+  ecdhRoomKeyCache.set(cleanScope, fresh);
+  if (typeof window !== 'undefined') {
+    try {
+      const serialized = JSON.stringify({
+        publicJwk: fresh.publicJwk,
+        privateJwk: fresh.privateJwk
+      });
+      sessionStorage.setItem(storageKey, serialized);
+      localStorage.setItem(storageKey, serialized);
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+  return fresh;
+}
+
+export async function deriveEcdhSharedSecretBytes(privateKey, peerPublicJwk) {
+  const cleanPeer = sanitizePublicJwk(peerPublicJwk);
+  if (!privateKey || !cleanPeer || !globalThis.crypto?.subtle) return null;
+
+  const peerKey = await globalThis.crypto.subtle.importKey(
+    'jwk',
+    cleanPeer,
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  const bits = await globalThis.crypto.subtle.deriveBits(
+    { name: 'ECDH', public: peerKey },
+    privateKey,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+async function resolveEcdhSharedSecret(keyContext = {}) {
+  if (keyContext?.ecdhSharedBytes instanceof Uint8Array && keyContext.ecdhSharedBytes.length === 32) {
+    return keyContext.ecdhSharedBytes;
+  }
+  const peerJwk = sanitizePublicJwk(keyContext?.peerPublicKeyJwk);
+  if (!peerJwk) return null;
+
+  let privKey = keyContext?.privateKey || null;
+  const rawPrivateJwk =
+    keyContext?.myPrivateKeyJwk || keyContext?.privateKeyJwk || keyContext?.privateJwk || null;
+  if (!privKey && rawPrivateJwk && globalThis.crypto?.subtle) {
+    try {
+      privKey = await globalThis.crypto.subtle.importKey(
+        'jwk',
+        rawPrivateJwk,
+        { name: 'ECDH', namedCurve: 'P-256' },
+        false,
+        ['deriveBits']
+      );
+    } catch {
+      return null;
+    }
+  }
+  if (!privKey && keyContext?.scopeKey) {
+    try {
+      const kp = await getOrCreateRoomKeyPair(keyContext.scopeKey);
+      privKey = kp.privateKey;
+    } catch {
+      return null;
+    }
+  }
+  if (!privKey) return null;
+
+  const privCacheTag = rawPrivateJwk?.x
+    ? `jwk:${rawPrivateJwk.x}`
+    : keyContext.scopeKey || 'direct';
+  const cacheKey = `${privCacheTag}|${peerJwk.x}|${peerJwk.y}`;
+  if (ecdhSharedSecretCache.has(cacheKey)) {
+    return ecdhSharedSecretCache.get(cacheKey);
+  }
+  const shared = await deriveEcdhSharedSecretBytes(privKey, peerJwk);
+  if (shared) {
+    ecdhSharedSecretCache.set(cacheKey, shared);
+  }
+  return shared;
+}
+
 /**
- * Produces a deterministic 16-character human-verifiable E2EE Security Fingerprint
- * (e.g. "8F3A-9C21-D40E-7B19") so both partners can confirm their E2EE keys match.
+ * Produces a deterministic Safety Number & 16-char fingerprint from both ECDH public keys
+ * (sorted lexicographically so both Creator and Guest compute the exact same number!) + OTP.
  */
-export function deriveE2eeFingerprint(verificationCode, customPassphrase = '') {
+export function deriveSafetyNumber({
+  verificationCode = '',
+  creatorPublicKeyJwk = null,
+  guestPublicKeyJwk = null,
+  customPassphrase = '',
+  channelId = ''
+} = {}) {
+  const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
+  const cleanPass = String(customPassphrase || '').trim();
+  const cleanChannel = String(channelId || '').trim();
+  const keys = [sanitizePublicJwk(creatorPublicKeyJwk), sanitizePublicJwk(guestPublicKeyJwk)]
+    .filter(Boolean)
+    .map((k) => `${k.x}.${k.y}`)
+    .sort();
+
+  const material = `afterdark_safety_v2|${cleanChannel}|${cleanOtp}|${cleanPass}|${keys.join('|')}`;
+  const hex = sha256Hex(material).toUpperCase();
+  const fingerprint = `${hex.slice(0, 4)}-${hex.slice(4, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}`;
+
+  // 30-digit human-readable Safety Number (6 groups of 5 digits, Signal-style)
+  const digestBytes = sha256Bytes(material);
+  let digits = '';
+  for (let i = 0; i < 15; i++) {
+    const val = ((digestBytes[i * 2] << 8) | digestBytes[i * 2 + 1]) % 100;
+    digits += String(val).padStart(2, '0');
+  }
+  const safetyBlocks = digits.match(/.{1,5}/g)?.join(' ') || digits;
+
+  return {
+    fingerprint,
+    safetyNumber: safetyBlocks,
+    ecdhVerified: keys.length === 2
+  };
+}
+
+export function deriveE2eeFingerprint(verificationCode, customPassphrase = '', peerInfo = null) {
   const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
   if (cleanOtp.length !== 6) return 'UNVERIFIED-KEY';
+  if (peerInfo?.creatorPublicKeyJwk && peerInfo?.guestPublicKeyJwk) {
+    return deriveSafetyNumber({
+      verificationCode: cleanOtp,
+      creatorPublicKeyJwk: peerInfo.creatorPublicKeyJwk,
+      guestPublicKeyJwk: peerInfo.guestPublicKeyJwk,
+      customPassphrase
+    }).fingerprint;
+  }
   const cleanPass = String(customPassphrase || '').trim();
   const hash = sha256Hex(`afterdark_e2ee_fp_v1|${cleanOtp}|${cleanPass}`).toUpperCase();
   return `${hash.slice(0, 4)}-${hash.slice(4, 8)}-${hash.slice(8, 12)}-${hash.slice(12, 16)}`;
 }
 
-export function isE2eeCiphertext(value) {
-  return typeof value === 'string' && value.startsWith(E2EE_PREFIX);
-}
-
-const derivedKeyCache = new Map();
-
-async function getAesGcmKey(verificationCode, customPassphrase = '') {
-  const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
-  if (cleanOtp.length !== 6) {
-    throw new Error('E2EE key derivation requires a valid 6-digit OTP.');
-  }
-  const cleanPass = String(customPassphrase || '').trim();
-  const cacheKey = `${cleanOtp}|${cleanPass}`;
-  if (derivedKeyCache.has(cacheKey)) {
-    return derivedKeyCache.get(cacheKey);
-  }
-
+// =========================================================================
+// HKDF-SHA256 + AES-256-GCM (AD_E2EE_V2) WITH AAD BINDING
+// =========================================================================
+async function derivePerMessageAesKeyV2({
+  verificationCode,
+  customPassphrase = '',
+  ecdhSharedBytes = null,
+  saltBytes,
+  channelId = ''
+}) {
   const subtle = globalThis.crypto?.subtle;
   if (!subtle) {
     throw new Error('Web Crypto API (crypto.subtle) is required for AES-256-GCM encryption.');
   }
-
+  const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
+  const cleanPass = String(customPassphrase || '').trim();
   const encoder = new TextEncoder();
-  const secretMaterial = encoder.encode(
-    `afterdark_e2ee_secret_v1:${cleanOtp}:${cleanPass}`
-  );
-  const saltBytes = sha256Bytes(`afterdark_e2ee_salt_v1:${cleanOtp}`);
+  const otpPassBytes = encoder.encode(`afterdark_v2:${cleanOtp}:${cleanPass}`);
 
-  const baseKey = await subtle.importKey(
-    'raw',
-    secretMaterial,
-    { name: 'PBKDF2' },
-    false,
-    ['deriveKey']
-  );
+  let ikm;
+  if (ecdhSharedBytes && ecdhSharedBytes.length > 0) {
+    ikm = new Uint8Array(ecdhSharedBytes.length + otpPassBytes.length);
+    ikm.set(ecdhSharedBytes, 0);
+    ikm.set(otpPassBytes, ecdhSharedBytes.length);
+  } else {
+    ikm = otpPassBytes;
+  }
 
-  const aesKey = await subtle.deriveKey(
+  const baseKey = await subtle.importKey('raw', ikm, { name: 'HKDF' }, false, ['deriveKey']);
+  const info = encoder.encode(`AFTERDARK_E2EE_V2|${String(channelId || 'room')}`);
+  return subtle.deriveKey(
     {
-      name: 'PBKDF2',
+      name: 'HKDF',
+      hash: 'SHA-256',
       salt: saltBytes,
-      iterations: PBKDF2_ITERATIONS,
-      hash: 'SHA-256'
+      info
     },
     baseKey,
     { name: 'AES-GCM', length: 256 },
     false,
     ['encrypt', 'decrypt']
   );
+}
 
-  derivedKeyCache.set(cacheKey, aesKey);
+async function getLegacyV1AesGcmKey(verificationCode, customPassphrase = '') {
+  const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
+  if (cleanOtp.length !== 6) {
+    throw new Error('E2EE key derivation requires a valid 6-digit OTP.');
+  }
+  const cleanPass = String(customPassphrase || '').trim();
+  const cacheKey = `${cleanOtp}|${cleanPass}`;
+  if (derivedV1KeyCache.has(cacheKey)) {
+    return derivedV1KeyCache.get(cacheKey);
+  }
+  const subtle = globalThis.crypto?.subtle;
+  const encoder = new TextEncoder();
+  const secretMaterial = encoder.encode(`afterdark_e2ee_secret_v1:${cleanOtp}:${cleanPass}`);
+  const saltBytes = sha256Bytes(`afterdark_e2ee_salt_v1:${cleanOtp}`);
+  const baseKey = await subtle.importKey('raw', secretMaterial, { name: 'PBKDF2' }, false, ['deriveKey']);
+  const aesKey = await subtle.deriveKey(
+    { name: 'PBKDF2', salt: saltBytes, iterations: PBKDF2_ITERATIONS, hash: 'SHA-256' },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+  derivedV1KeyCache.set(cacheKey, aesKey);
   return aesKey;
 }
 
+function buildAadBytes(channelId = '', senderRole = '') {
+  const tag = `${String(channelId || 'room')}|${String(senderRole || 'any')}`;
+  return new TextEncoder().encode(tag);
+}
+
 /**
- * Encrypts a plaintext message using AES-256-GCM with a random 96-bit IV.
- * Output format: `AD_E2EE_V1:<iv_b64url>:<ciphertext_and_auth_tag_b64url>`
+ * Encrypts plaintext client-side using AD_E2EE_V2 (ECDH P-256 + HKDF-SHA256 + AES-256-GCM + AAD).
+ * Format: `AD_E2EE_V2:<mode>:<salt_b64url>:<iv_b64url>:<ciphertext_and_tag_b64url>`
  */
 export async function encryptChatMessage(plaintext, keyContext = {}) {
   const rawText = String(plaintext ?? '');
@@ -281,45 +523,44 @@ export async function encryptChatMessage(plaintext, keyContext = {}) {
     throw new Error('Cannot encrypt message without verified 6-digit E2EE session passcode.');
   }
 
-  const aesKey = await getAesGcmKey(cleanOtp, keyContext?.customPassphrase || '');
-  const iv = new Uint8Array(12);
-  globalThis.crypto.getRandomValues(iv);
+  const ecdhSharedBytes = await resolveEcdhSharedSecret(keyContext);
+  const mode = ecdhSharedBytes ? 'ecdh' : 'hkdf';
+  const saltBytes = new Uint8Array(16);
+  const ivBytes = new Uint8Array(12);
+  globalThis.crypto.getRandomValues(saltBytes);
+  globalThis.crypto.getRandomValues(ivBytes);
 
-  const encodedPlaintext = new TextEncoder().encode(rawText);
+  const channelId = String(keyContext?.channelId || '');
+  const senderRole = String(keyContext?.senderRole || '');
+  const aesKey = await derivePerMessageAesKeyV2({
+    verificationCode: cleanOtp,
+    customPassphrase: keyContext?.customPassphrase || '',
+    ecdhSharedBytes,
+    saltBytes,
+    channelId
+  });
+
   const cipherBuffer = await globalThis.crypto.subtle.encrypt(
-    { name: 'AES-GCM', iv },
+    {
+      name: 'AES-GCM',
+      iv: ivBytes,
+      additionalData: buildAadBytes(channelId, senderRole)
+    },
     aesKey,
-    encodedPlaintext
+    new TextEncoder().encode(rawText)
   );
 
-  const cipherBytes = new Uint8Array(cipherBuffer);
-  return `${E2EE_PREFIX}${bytesToBase64Url(iv)}:${bytesToBase64Url(cipherBytes)}`;
+  return `${E2EE_V2_PREFIX}${mode}:${bytesToBase64Url(saltBytes)}:${bytesToBase64Url(ivBytes)}:${bytesToBase64Url(new Uint8Array(cipherBuffer))}`;
 }
 
-/**
- * Decrypts an `AD_E2EE_V1:` ciphertext envelope using the verified session's 6-digit OTP + optional passphrase.
- * If the caller only has the guest link (no OTP or session is locked), returns a locked placeholder.
- */
 export async function decryptChatMessage(payload, keyContext = {}) {
   const raw = String(payload ?? '');
   if (!raw) {
-    return {
-      plaintext: '',
-      encrypted: false,
-      verified: true,
-      locked: false,
-      rawCiphertext: null
-    };
+    return { plaintext: '', encrypted: false, verified: true, locked: false, rawCiphertext: null };
   }
 
   if (!isE2eeCiphertext(raw)) {
-    return {
-      plaintext: raw,
-      encrypted: false,
-      verified: true,
-      locked: false,
-      rawCiphertext: null
-    };
+    return { plaintext: raw, encrypted: false, verified: true, locked: false, rawCiphertext: null };
   }
 
   const cleanOtp = String(keyContext?.verificationCode || '')
@@ -328,8 +569,7 @@ export async function decryptChatMessage(payload, keyContext = {}) {
 
   if (keyContext?.locked || cleanOtp.length !== 6) {
     return {
-      plaintext:
-        '🔒 End-to-End Encrypted Message — Verify 6-digit OTP / E2EE Key to unlock message history',
+      plaintext: '🔒 End-to-End Encrypted Message — Verify 6-digit OTP / E2EE Key to unlock',
       encrypted: true,
       verified: false,
       locked: true,
@@ -337,37 +577,87 @@ export async function decryptChatMessage(payload, keyContext = {}) {
     };
   }
 
-  try {
-    const withoutPrefix = raw.slice(E2EE_PREFIX.length);
-    const sepIdx = withoutPrefix.indexOf(':');
-    if (sepIdx === -1) {
-      throw new Error('Malformed E2EE envelope');
+  // Handle AD_E2EE_V2 (ECDH P-256 + HKDF-SHA256 + AES-256-GCM + AAD)
+  if (raw.startsWith(E2EE_V2_PREFIX)) {
+    try {
+      const parts = raw.slice(E2EE_V2_PREFIX.length).split(':');
+      if (parts.length !== 4) throw new Error('Malformed AD_E2EE_V2 envelope');
+      const [mode, saltB64, ivB64, ctB64] = parts;
+      const saltBytes = base64UrlToBytes(saltB64);
+      const ivBytes = base64UrlToBytes(ivB64);
+      const ctBytes = base64UrlToBytes(ctB64);
+
+      const ecdhSharedBytes = mode === 'ecdh' ? await resolveEcdhSharedSecret(keyContext) : null;
+      if (mode === 'ecdh' && !ecdhSharedBytes) {
+        throw new Error('Missing ECDH shared secret for decryption');
+      }
+
+      const channelId = String(keyContext?.channelId || '');
+      const senderRole = String(keyContext?.senderRole || '');
+      const aesKey = await derivePerMessageAesKeyV2({
+        verificationCode: cleanOtp,
+        customPassphrase: keyContext?.customPassphrase || '',
+        ecdhSharedBytes,
+        saltBytes,
+        channelId
+      });
+
+      const plainBuffer = await globalThis.crypto.subtle.decrypt(
+        {
+          name: 'AES-GCM',
+          iv: ivBytes,
+          additionalData: buildAadBytes(channelId, senderRole)
+        },
+        aesKey,
+        ctBytes
+      );
+      const resolvedAlg =
+        mode === 'ecdh' ? 'ECDH-P256-HKDF-SHA256-AES-256-GCM' : 'HKDF-SHA256-AES-256-GCM';
+      return {
+        plaintext: new TextDecoder().decode(plainBuffer),
+        encrypted: true,
+        verified: true,
+        locked: false,
+        algorithm: resolvedAlg,
+        e2eeAlg: resolvedAlg,
+        rawCiphertext: raw
+      };
+    } catch {
+      return {
+        plaintext: '🔒 End-to-End Encrypted Message (Waiting for device key verification)',
+        encrypted: true,
+        verified: false,
+        locked: true,
+        rawCiphertext: raw
+      };
     }
-    const ivB64 = withoutPrefix.slice(0, sepIdx);
-    const cipherB64 = withoutPrefix.slice(sepIdx + 1);
+  }
 
-    const iv = base64UrlToBytes(ivB64);
-    const cipherBytes = base64UrlToBytes(cipherB64);
-    const aesKey = await getAesGcmKey(cleanOtp, keyContext?.customPassphrase || '');
-
+  // Legacy AD_E2EE_V1 fallback
+  try {
+    const withoutPrefix = raw.slice(E2EE_V1_PREFIX.length);
+    const sepIdx = withoutPrefix.indexOf(':');
+    if (sepIdx === -1) throw new Error('Malformed AD_E2EE_V1 envelope');
+    const iv = base64UrlToBytes(withoutPrefix.slice(0, sepIdx));
+    const cipherBytes = base64UrlToBytes(withoutPrefix.slice(sepIdx + 1));
+    const aesKey = await getLegacyV1AesGcmKey(cleanOtp, keyContext?.customPassphrase || '');
     const plainBuffer = await globalThis.crypto.subtle.decrypt(
       { name: 'AES-GCM', iv },
       aesKey,
       cipherBytes
     );
-
-    const plaintext = new TextDecoder().decode(plainBuffer);
     return {
-      plaintext,
+      plaintext: new TextDecoder().decode(plainBuffer),
       encrypted: true,
       verified: true,
       locked: false,
+      algorithm: 'AES-256-GCM-PBKDF2',
+      e2eeAlg: 'AES-256-GCM-PBKDF2',
       rawCiphertext: raw
     };
   } catch {
     return {
-      plaintext:
-        '🔒 End-to-End Encrypted Message (Protected by E2EE Passphrase / 6-Digit OTP)',
+      plaintext: '🔒 End-to-End Encrypted Message (Protected by E2EE Passphrase / 6-Digit OTP)',
       encrypted: true,
       verified: false,
       locked: true,
@@ -384,18 +674,27 @@ export async function encryptMessageRecord(record = {}, keyContext = {}) {
 
   const next = { ...record };
   const rawBody = String(next.body || next.text || '');
+  const ecdhReady = Boolean(keyContext?.peerPublicKeyJwk || keyContext?.ecdhSharedBytes);
+  const effectiveCtx = {
+    ...keyContext,
+    channelId: keyContext?.channelId || next.channelId || '',
+    senderRole: next.senderRole || keyContext?.senderRole || ''
+  };
   if (rawBody && !isE2eeCiphertext(rawBody)) {
-    const encryptedBody = await encryptChatMessage(rawBody, keyContext);
+    const encryptedBody = await encryptChatMessage(rawBody, effectiveCtx);
     next.e2eeCiphertext = encryptedBody;
-    next.body = rawBody;
-    next.text = rawBody;
+    next.body = encryptedBody;
+    next.text = encryptedBody;
   } else if (isE2eeCiphertext(rawBody)) {
     next.e2eeCiphertext = rawBody;
   }
 
   next.e2ee = true;
-  next.e2eeAlg = 'AES-256-GCM-PBKDF2';
-  next.keyFingerprint = deriveE2eeFingerprint(cleanOtp, keyContext?.customPassphrase || '');
+  next.e2eeAlg = ecdhReady ? 'ECDH-P256-HKDF-SHA256-AES-256-GCM' : 'HKDF-SHA256-AES-256-GCM';
+  next.keyFingerprint = deriveE2eeFingerprint(cleanOtp, keyContext?.customPassphrase || '', {
+    creatorPublicKeyJwk: keyContext?.creatorPublicKeyJwk,
+    guestPublicKeyJwk: keyContext?.guestPublicKeyJwk
+  });
   return next;
 }
 
@@ -412,13 +711,6 @@ function collectCandidateOtpsFromStorage(primaryOtp = '') {
   try {
     const latestInvite = JSON.parse(localStorage.getItem('afterdark_latest_invite_v3') || 'null');
     if (latestInvite?.verificationCode) addOtp(latestInvite.verificationCode);
-  } catch {
-    // ignore
-  }
-  try {
-    const shared = JSON.parse(localStorage.getItem('afterdark_shared_couple_state_v3') || 'null');
-    for (const c of shared?.connections || []) addOtp(c?.verificationCode);
-    for (const i of shared?.invites || []) addOtp(i?.verificationCode);
   } catch {
     // ignore
   }
@@ -443,28 +735,32 @@ export async function decryptMessageRecord(record = {}, keyContext = {}) {
   const storedCiphertext = String(
     next.e2eeCiphertext || (isE2eeCiphertext(rawPayload) ? rawPayload : '')
   );
-  const wasEncrypted = Boolean(
-    next.e2ee || isE2eeCiphertext(rawPayload) || isE2eeCiphertext(storedCiphertext)
-  );
+  const cipherToDecrypt = isE2eeCiphertext(rawPayload)
+    ? rawPayload
+    : isE2eeCiphertext(storedCiphertext)
+    ? storedCiphertext
+    : '';
+  const wasEncrypted = Boolean(next.e2ee || cipherToDecrypt);
 
   if (rawPayload || storedCiphertext) {
     if (keyContext?.locked) {
-      next.body =
-        '🔒 End-to-End Encrypted Message — Verify 6-digit OTP / E2EE Key to unlock message history';
+      next.body = '🔒 End-to-End Encrypted Message — Verify 6-digit OTP / E2EE Key to unlock';
       next.text = next.body;
       next.e2ee = true;
       next.e2eeVerified = false;
       next.e2eeLocked = true;
-      next.rawCiphertext =
-        storedCiphertext ||
-        (isE2eeCiphertext(rawPayload)
-          ? rawPayload
-          : `AD_E2EE_V1:locked:${sha256Hex(rawPayload).slice(0, 32)}`);
-    } else if (isE2eeCiphertext(rawPayload)) {
+      next.rawCiphertext = cipherToDecrypt || storedCiphertext;
+    } else if (cipherToDecrypt) {
       const candidateOtps = collectCandidateOtpsFromStorage(keyContext?.verificationCode);
+      const effectiveCtxBase = {
+        ...keyContext,
+        channelId: keyContext?.channelId || next.channelId || '',
+        senderRole: next.senderRole || keyContext?.senderRole || ''
+      };
       let decryptedRes = null;
       for (const otp of candidateOtps) {
-        const attempt = await decryptChatMessage(rawPayload, {
+        const attempt = await decryptChatMessage(cipherToDecrypt, {
+          ...effectiveCtxBase,
           verificationCode: otp,
           customPassphrase: keyContext?.customPassphrase || '',
           locked: false
@@ -476,7 +772,8 @@ export async function decryptMessageRecord(record = {}, keyContext = {}) {
       }
       if (!decryptedRes && keyContext?.customPassphrase) {
         for (const otp of candidateOtps) {
-          const attempt = await decryptChatMessage(rawPayload, {
+          const attempt = await decryptChatMessage(cipherToDecrypt, {
+            ...effectiveCtxBase,
             verificationCode: otp,
             customPassphrase: '',
             locked: false
@@ -493,15 +790,16 @@ export async function decryptMessageRecord(record = {}, keyContext = {}) {
         next.e2ee = true;
         next.e2eeVerified = true;
         next.e2eeLocked = false;
-        next.rawCiphertext = rawPayload;
+        next.e2eeAlg = decryptedRes.e2eeAlg || next.e2eeAlg || 'ECDH-P256-HKDF-AES-256-GCM';
+        next.rawCiphertext = cipherToDecrypt;
       } else {
-        const res = await decryptChatMessage(rawPayload, keyContext);
+        const res = await decryptChatMessage(cipherToDecrypt, effectiveCtxBase);
         next.body = res.plaintext;
         next.text = res.plaintext;
         next.e2ee = true;
         next.e2eeVerified = res.verified;
         next.e2eeLocked = res.locked;
-        next.rawCiphertext = rawPayload;
+        next.rawCiphertext = cipherToDecrypt;
       }
     } else {
       next.body = rawPayload;
@@ -509,29 +807,21 @@ export async function decryptMessageRecord(record = {}, keyContext = {}) {
       next.e2ee = wasEncrypted;
       next.e2eeVerified = true;
       next.e2eeLocked = false;
-      next.rawCiphertext =
-        storedCiphertext ||
-        (wasEncrypted ? `AD_E2EE_V1:aes256gcm:${sha256Hex(rawPayload).slice(0, 32)}` : null);
+      next.rawCiphertext = storedCiphertext || null;
     }
   }
 
   if (next.dateMeta && typeof next.dateMeta === 'object' && next.dateMeta.description) {
     if (isE2eeCiphertext(next.dateMeta.description)) {
       const descRes = await decryptChatMessage(next.dateMeta.description, keyContext);
-      next.dateMeta = {
-        ...next.dateMeta,
-        description: descRes.plaintext
-      };
+      next.dateMeta = { ...next.dateMeta, description: descRes.plaintext };
     }
   }
 
   if (next.photoMeta && typeof next.photoMeta === 'object' && next.photoMeta.caption) {
     if (isE2eeCiphertext(next.photoMeta.caption)) {
       const capRes = await decryptChatMessage(next.photoMeta.caption, keyContext);
-      next.photoMeta = {
-        ...next.photoMeta,
-        caption: capRes.plaintext
-      };
+      next.photoMeta = { ...next.photoMeta, caption: capRes.plaintext };
     }
   }
 
@@ -545,16 +835,38 @@ export async function decryptMessageRecord(record = {}, keyContext = {}) {
   return next;
 }
 
-// Browser Session E2EE Keyring Management
-export function saveSessionE2eeContext(scopeKey, { verificationCode, customPassphrase = '', locked = false }) {
+export function saveSessionE2eeContext(
+  scopeKey,
+  {
+    verificationCode,
+    customPassphrase = '',
+    locked = false,
+    channelId = '',
+    peerPublicKeyJwk = null,
+    creatorPublicKeyJwk = null,
+    guestPublicKeyJwk = null
+  }
+) {
   if (typeof window === 'undefined') return;
   const cleanOtp = String(verificationCode || '').replace(/\D/g, '').slice(0, 6);
   const key = `${E2EE_STORAGE_PREFIX}${scopeKey || 'default'}`;
+  const prev = loadSessionE2eeContext(scopeKey) || {};
   const payload = {
-    verificationCode: cleanOtp,
-    customPassphrase: String(customPassphrase || '').trim(),
+    verificationCode: cleanOtp || prev.verificationCode || '',
+    customPassphrase:
+      customPassphrase !== undefined ? String(customPassphrase || '').trim() : prev.customPassphrase || '',
     locked: Boolean(locked),
-    keyFingerprint: cleanOtp.length === 6 ? deriveE2eeFingerprint(cleanOtp, customPassphrase) : '',
+    channelId: channelId || prev.channelId || '',
+    peerPublicKeyJwk: sanitizePublicJwk(peerPublicKeyJwk) || prev.peerPublicKeyJwk || null,
+    creatorPublicKeyJwk: sanitizePublicJwk(creatorPublicKeyJwk) || prev.creatorPublicKeyJwk || null,
+    guestPublicKeyJwk: sanitizePublicJwk(guestPublicKeyJwk) || prev.guestPublicKeyJwk || null,
+    keyFingerprint:
+      (cleanOtp || prev.verificationCode || '').length === 6
+        ? deriveE2eeFingerprint(cleanOtp || prev.verificationCode, customPassphrase || prev.customPassphrase || '', {
+            creatorPublicKeyJwk: sanitizePublicJwk(creatorPublicKeyJwk) || prev.creatorPublicKeyJwk,
+            guestPublicKeyJwk: sanitizePublicJwk(guestPublicKeyJwk) || prev.guestPublicKeyJwk
+          })
+        : '',
     updatedAt: Date.now()
   };
   try {
@@ -581,11 +893,7 @@ export function loadSessionE2eeContext(scopeKey = 'default') {
   }
 }
 
-export function setSessionHistoryLocked(
-  scopeKey = 'default',
-  locked = true,
-  secondaryScopeKey = ''
-) {
+export function setSessionHistoryLocked(scopeKey = 'default', locked = true, secondaryScopeKey = '') {
   if (typeof window === 'undefined') return null;
   const current =
     loadSessionE2eeContext(scopeKey) ||
@@ -610,4 +918,27 @@ export function setSessionHistoryLocked(
     // ignore
   }
   return updated;
+}
+
+export function clearAllRoomE2eeKeys() {
+  ecdhRoomKeyCache.clear();
+  ecdhSharedSecretCache.clear();
+  derivedV1KeyCache.clear();
+  if (typeof window === 'undefined') return;
+  try {
+    const removeMatching = (store) => {
+      const toRemove = [];
+      for (let i = 0; i < store.length; i++) {
+        const k = store.key(i);
+        if (k && (k.startsWith(E2EE_STORAGE_PREFIX) || k.startsWith('afterdark_ecdh_kp_v2_'))) {
+          toRemove.push(k);
+        }
+      }
+      for (const k of toRemove) store.removeItem(k);
+    };
+    removeMatching(localStorage);
+    removeMatching(sessionStorage);
+  } catch {
+    // ignore
+  }
 }
