@@ -1430,7 +1430,11 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
       typeof window !== 'undefined' ? localStorage.getItem(CREATOR_USER_CACHE_KEY) : null;
     if (cachedUserRaw) {
       const cachedUser = JSON.parse(cachedUserRaw);
-      if (cachedUser?.email) headers['X-User-Email'] = String(cachedUser.email);
+      if (cachedUser?.privacyShield) {
+        if (cachedUser?.emailHash) headers['X-User-Hash'] = String(cachedUser.emailHash);
+      } else if (cachedUser?.email) {
+        headers['X-User-Email'] = String(cachedUser.email);
+      }
       if (cachedUser?.displayName) headers['X-User-Name'] = String(cachedUser.displayName);
     }
   } catch {

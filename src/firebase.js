@@ -17,6 +17,11 @@ import {
   serverTimestamp
 } from 'firebase/firestore';
 import firebaseConfig from '../firebase-applet-config.json';
+import {
+  maskEmailAddress,
+  normalizeGoogleGroupEmail,
+  derivePrivateGroupHandle
+} from './auth-privacy.js';
 
 export const OperationType = Object.freeze({
   CREATE: 'create',
@@ -104,7 +109,10 @@ if (typeof window !== 'undefined') {
  * Persists or updates the authenticated user's isolated profile in `/users/{uid}`.
  * Enforces exact schema keys matching `firestore.rules` and `firebase-blueprint.json`.
  */
-export async function syncUserProfileToFirestore(fbUser) {
+export async function syncUserProfileToFirestore(
+  fbUser,
+  { hideEmail = true, groupAlias = '' } = {}
+) {
   if (!db || !fbUser?.uid || !fbUser?.email || !fbUser?.emailVerified) return false;
   const userPath = `users/${fbUser.uid}`;
   const ref = doc(db, 'users', fbUser.uid);
@@ -113,7 +121,13 @@ export async function syncUserProfileToFirestore(fbUser) {
   )
     .trim()
     .slice(0, 80);
-  const email = String(fbUser.email).trim().toLowerCase().slice(0, 160);
+  const rawEmail = String(fbUser.email).trim().toLowerCase().slice(0, 160);
+  const cleanGroup = normalizeGoogleGroupEmail(groupAlias);
+  const shieldedEmail =
+    cleanGroup ||
+    maskEmailAddress(rawEmail) ||
+    derivePrivateGroupHandle(fbUser.uid);
+  const email = (hideEmail !== false ? shieldedEmail : rawEmail).slice(0, 160);
   const photoURL = String(fbUser.photoURL || '').trim().slice(0, 512);
 
   try {

@@ -38,7 +38,11 @@ import {
   subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
-import { signInWithGoogleAccount } from './google-auth';
+import {
+  signInWithGoogleAccount,
+  consumeGoogleRedirectSignIn,
+  pollGoogleAuthBridge
+} from './google-auth';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
 import { E2eeSafetyModal } from './E2eeSafetyModal';
@@ -228,6 +232,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
   const [showExtrasMenu, setShowExtrasMenu] = useState(false);
   const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [guestBridge, setGuestBridge] = useState(null);
   const [activeBrandId, setActiveBrandId] = useState('flipkart_minutes');
   const [userCity, setUserCity] = useState('Hyderabad');
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -598,16 +603,80 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
     };
   }, [stage, guestToken, connection?.id, connection?.channelId]);
 
+  useEffect(() => {
+    if (stage === 'chat') return undefined;
+    let active = true;
+    consumeGoogleRedirectSignIn(resilientApiRequest)
+      .then((res) => {
+        if (!active || !res?.ok || !res?.user) return;
+        const safeHandle =
+          res.user.groupAlias || res.user.maskedEmail || 'Google Privacy Shield';
+        setGuestName((prev) => res.user.displayName || prev);
+        setBanner(
+          `✅ Google Account verified as ${res.user.displayName} (${safeHandle} — personal mail ID hidden)! Enter your partner’s 6-digit OTP below to pair ♥`
+        );
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [stage]);
+
+  useEffect(() => {
+    if (!guestBridge?.bridgeId || !guestBridge?.bridgeSecret) return undefined;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await pollGoogleAuthBridge(
+          guestBridge.bridgeId,
+          guestBridge.bridgeSecret,
+          resilientApiRequest
+        );
+        if (cancelled) return;
+        if (res?.status === 'completed' && res?.user) {
+          const safeHandle =
+            res.user.groupAlias || res.user.maskedEmail || 'Google Privacy Shield';
+          setGuestBridge(null);
+          setGuestName((prev) => res.user.displayName || prev);
+          setBanner(
+            `✅ Google Bridge verified as ${res.user.displayName} (${safeHandle} — personal mail ID hidden)! Enter your partner’s 6-digit OTP below ♥`
+          );
+        } else if (res?.status === 'expired' || res?.status === 'consumed') {
+          setGuestBridge(null);
+        }
+      } catch {
+        // retry on next tick
+      }
+    };
+    const timer = setInterval(poll, 2200);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+    };
+  }, [guestBridge?.bridgeId, guestBridge?.bridgeSecret]);
+
   async function handleGoogleQuickFill() {
     clearFeedback();
     setGoogleBusy(true);
     try {
-      const result = await signInWithGoogleAccount(resilientApiRequest);
+      const result = await signInWithGoogleAccount(resilientApiRequest, {
+        hideEmail: true
+      });
       if (result.cancelled) return;
+      if (result.requiresBridge && result.bridge) {
+        setGuestBridge(result.bridge);
+        setBanner(
+          result.bridgeReason ||
+            'Open the secure Google Sign-In link below in your browser, then return here.'
+        );
+        return;
+      }
       if (result.ok && result.user) {
+        const safeHandle =
+          result.user.groupAlias || result.user.maskedEmail || 'Google Privacy Shield';
         setGuestName(result.user.displayName || guestName);
         setBanner(
-          `✅ Google Account verified as ${result.user.displayName} (${result.user.email})! Enter your partner’s 6-digit OTP below to pair ♥`
+          `✅ Google Account verified as ${result.user.displayName} (${safeHandle} — personal mail ID hidden)! Enter your partner’s 6-digit OTP below to pair ♥`
         );
       } else if (result.error) {
         setError(result.error);
@@ -1132,8 +1201,58 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 <GoogleSignInButton
                   onClick={handleGoogleQuickFill}
                   busy={googleBusy || busy}
-                  label="Quick-Fill Identity with Google (Optional)"
+                  label="Quick-Fill Shielded Identity with Google"
                 />
+                {guestBridge && (
+                  <div
+                    style={{
+                      marginTop: '10px',
+                      padding: '12px',
+                      borderRadius: '14px',
+                      background: 'rgba(255, 214, 153, 0.08)',
+                      border: '1px solid rgba(255, 214, 153, 0.35)'
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: '8px',
+                        marginBottom: '8px'
+                      }}
+                    >
+                      <strong style={{ fontSize: '12.5px', color: '#ffe8bf' }}>
+                        APK / Cross-Site Bridge ({guestBridge.pairingCode})
+                      </strong>
+                      <button
+                        type="button"
+                        className="ad-tool-btn"
+                        onClick={() => setGuestBridge(null)}
+                        style={{ padding: '2px 8px', fontSize: '11px' }}
+                      >
+                        Dismiss
+                      </button>
+                    </div>
+                    <a
+                      href={guestBridge.bridgeUrl}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="ad-btn ad-btn-primary"
+                      style={{
+                        display: 'inline-flex',
+                        justifyContent: 'center',
+                        alignItems: 'center',
+                        width: '100%',
+                        textDecoration: 'none',
+                        padding: '9px 12px',
+                        fontSize: '12.5px'
+                      }}
+                    >
+                      Continue Google Sign-In in Browser ↗
+                    </a>
+                  </div>
+                )}
               </div>
 
               <form className="ad-form guest-otp-form" onSubmit={acceptInvite}>

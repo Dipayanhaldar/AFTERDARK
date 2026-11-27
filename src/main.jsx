@@ -44,12 +44,20 @@ import {
   subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
-import { signInWithGoogleAccount, signOutGoogleAccount } from './google-auth';
+import {
+  signInWithGoogleAccount,
+  signOutGoogleAccount,
+  startGoogleAuthBridge,
+  pollGoogleAuthBridge,
+  consumeGoogleRedirectSignIn,
+  getAuthBridgeIdFromLocation
+} from './google-auth';
 import { syncRoomToFirestore, revokeRoomInFirestore } from './firebase';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { GuestApp } from './GuestApp';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
 import { E2eeSafetyModal } from './E2eeSafetyModal';
+import { GoogleAuthBridgeView, GooglePrivacyShieldPanel } from './GoogleAuthBridgeView';
 import './style.css';
 
 purgeStaleServiceWorkers();
@@ -355,6 +363,9 @@ function App() {
   const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [showMoreInviteOptions, setShowMoreInviteOptions] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [hideEmailWithShield, setHideEmailWithShield] = useState(true);
+  const [googleGroupAlias, setGoogleGroupAlias] = useState('');
+  const [bridgeSession, setBridgeSession] = useState(null);
   const [activeBrandId, setActiveBrandId] = useState('flipkart_minutes');
   const [userCity, setUserCity] = useState('Hyderabad');
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -773,6 +784,56 @@ function App() {
     }
   }, [token]);
 
+  // Complete mobile browser redirect Google Sign-In if returning from signInWithRedirect
+  useEffect(() => {
+    if (token) return undefined;
+    let active = true;
+    consumeGoogleRedirectSignIn(resilientApiRequest).then((res) => {
+      if (!active || !res?.ok || !res?.sessionToken || !res?.user) return;
+      completeCreatorGoogleSession(res);
+    });
+    return () => {
+      active = false;
+    };
+  }, [token]);
+
+  // Poll Universal APK / Cross-Site Google Auth Bridge while active
+  useEffect(() => {
+    if (!bridgeSession?.bridgeId || !bridgeSession?.bridgeSecret || token) return undefined;
+    let cancelled = false;
+    const pollBridge = async () => {
+      if (cancelled) return;
+      try {
+        const res = await pollGoogleAuthBridge(
+          bridgeSession.bridgeId,
+          bridgeSession.bridgeSecret,
+          resilientApiRequest
+        );
+        if (cancelled) return;
+        if (res?.status === 'completed' && res.sessionToken && res.user) {
+          setBridgeSession(null);
+          completeCreatorGoogleSession(res);
+        }
+      } catch (err) {
+        if (!cancelled && (err?.status === 410 || err?.status === 404)) {
+          setBridgeSession(null);
+        }
+      }
+    };
+    const timer = setInterval(pollBridge, 2000);
+    const onMsg = (evt) => {
+      if (evt?.data?.type === 'AFTERDARK_AUTH_BRIDGE_DONE' && evt.data.bridgeId === bridgeSession.bridgeId) {
+        pollBridge();
+      }
+    };
+    window.addEventListener('message', onMsg);
+    return () => {
+      cancelled = true;
+      clearInterval(timer);
+      window.removeEventListener('message', onMsg);
+    };
+  }, [bridgeSession?.bridgeId, bridgeSession?.bridgeSecret, token]);
+
   useEffect(() => {
     if (activeConnection && token) {
       loadConnectionDetails(activeConnection, token);
@@ -976,39 +1037,76 @@ function App() {
     }
   }
 
+  function completeCreatorGoogleSession(result) {
+    isolateCreatorCacheForUser(result.user);
+    resetAccountWorkspaceState();
+    localStorage.setItem(SESSION_KEY, result.sessionToken);
+    try {
+      localStorage.setItem(USER_CACHE_KEY, JSON.stringify(result.user));
+    } catch {
+      // ignore
+    }
+    setUser(result.user);
+    setToken(result.sessionToken);
+    setGeneratorForm((prev) => ({
+      ...prev,
+      creatorCustomName: result.user?.displayName || prev.creatorCustomName || ''
+    }));
+    const shieldedLabel = result.user.privacyShield
+      ? `Shielded: ${result.user.maskedEmail || result.user.email} · Group: ${result.user.groupAlias || 'Protected'}`
+      : result.user.email;
+    setStatusMessage(
+      `✅ Signed in with Google as ${result.user.displayName} (${shieldedLabel})! Generate or share your 1-on-1 Couple QR ♥`
+    );
+    setTab('invite');
+  }
+
   async function handleGoogleSignIn() {
     clearBanners();
     requestNativeNotificationPermission();
     setGoogleBusy(true);
     try {
-      const result = await signInWithGoogleAccount(resilientApiRequest);
-      if (result.cancelled) {
+      const result = await signInWithGoogleAccount(resilientApiRequest, {
+        hideEmail: hideEmailWithShield,
+        groupAlias: googleGroupAlias
+      });
+      if (result.cancelled || result.redirecting) {
+        return;
+      }
+      if (result.requiresBridge && result.bridge) {
+        setBridgeSession(result.bridge);
+        setStatusMessage(
+          result.bridgeReason ||
+            'Open the Google Sign-In link below in your browser to unlock this APK or published site.'
+        );
         return;
       }
       if (!result.ok || !result.sessionToken || !result.user) {
         setErrorMessage(result.error || 'Google Sign-In could not complete. Please try again.');
         return;
       }
-      isolateCreatorCacheForUser(result.user);
-      resetAccountWorkspaceState();
-      localStorage.setItem(SESSION_KEY, result.sessionToken);
-      try {
-        localStorage.setItem(USER_CACHE_KEY, JSON.stringify(result.user));
-      } catch {
-        // ignore
-      }
-      setUser(result.user);
-      setToken(result.sessionToken);
-      setGeneratorForm((prev) => ({
-        ...prev,
-        creatorCustomName: result.user?.displayName || prev.creatorCustomName || ''
-      }));
-      setStatusMessage(
-        `✅ Signed in with Google as ${result.user.displayName} (${result.user.email})! Generate or share your 1-on-1 Couple QR ♥`
-      );
-      setTab('invite');
+      completeCreatorGoogleSession(result);
     } catch (error) {
       setErrorMessage(error?.message || 'Google Sign-In failed.');
+    } finally {
+      setGoogleBusy(false);
+    }
+  }
+
+  async function handleStartUniversalBridge() {
+    clearBanners();
+    setGoogleBusy(true);
+    try {
+      const bridge = await startGoogleAuthBridge(resilientApiRequest, {
+        hideEmail: hideEmailWithShield,
+        groupAlias: googleGroupAlias
+      });
+      setBridgeSession(bridge);
+      setStatusMessage(
+        `Universal Google Auth Bridge ready (Code ${bridge.pairingCode}). Tap "Continue Google Sign-In in Browser ↗" below.`
+      );
+    } catch (error) {
+      setErrorMessage(error?.message || 'Could not start Google Auth Bridge.');
     } finally {
       setGoogleBusy(false);
     }
@@ -1483,8 +1581,18 @@ function App() {
               >
                 Private Chat {activeConnection?.status === 'active' ? '●' : ''}
               </button>
-              <div className="ad-user-chip">
-                <span>{user.displayName}</span>
+              <div
+                className="ad-user-chip"
+                title={
+                  user.privacyShield
+                    ? `Privacy Shield Active · ${user.groupAlias || user.maskedEmail}`
+                    : user.email
+                }
+              >
+                <span>
+                  {user.displayName}
+                  {user.privacyShield ? ' 🛡️' : ''}
+                </span>
                 <button type="button" className="ad-signout-mini" onClick={handleLogout}>
                   Sign Out
                 </button>
@@ -1592,6 +1700,16 @@ function App() {
                   onClick={handleGoogleSignIn}
                   busy={googleBusy || busy}
                   label="Continue with Google Account"
+                />
+                <GooglePrivacyShieldPanel
+                  hideEmail={hideEmailWithShield}
+                  onToggleHideEmail={setHideEmailWithShield}
+                  groupAlias={googleGroupAlias}
+                  onChangeGroupAlias={setGoogleGroupAlias}
+                  bridgeSession={bridgeSession}
+                  onStartBridge={handleStartUniversalBridge}
+                  onCancelBridge={() => setBridgeSession(null)}
+                  busy={googleBusy || busy}
                 />
                 <div
                   style={{
@@ -2489,7 +2607,10 @@ function App() {
 // Whenever a Guest scans the QR Code or opens the link (`/?invite=<token>` or `/guest` or `/invite/<token>`),
 // mount ONLY the standalone login-free <GuestApp /> so it NEVER returns 404 on any host!
 const rootElement = document.getElementById('root');
-if (isGuestInviteLocation()) {
+const authBridgeId = getAuthBridgeIdFromLocation();
+if (authBridgeId) {
+  createRoot(rootElement).render(<GoogleAuthBridgeView bridgeId={authBridgeId} />);
+} else if (isGuestInviteLocation()) {
   createRoot(rootElement).render(<GuestApp />);
 } else {
   createRoot(rootElement).render(<App />);

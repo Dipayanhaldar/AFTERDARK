@@ -27,6 +27,12 @@ import {
   encryptChatMessage,
   decryptChatMessage
 } from '../src/e2ee-crypto.js';
+import {
+  maskEmailAddress,
+  normalizeGoogleGroupEmail,
+  derivePrivateGroupHandle,
+  isAllowedByGoogleGroupPolicy
+} from '../src/auth-privacy.js';
 
 const scrypt = promisify(scryptCb);
 
@@ -400,9 +406,16 @@ function verifyTokenPayload(rawToken, expectedPrefix) {
 }
 
 function issueSignedCreatorToken(user) {
+  const rawEmail = String(user.email || '').trim().toLowerCase();
+  const emailHash = user.emailHash || (rawEmail ? hashValue(rawEmail) : '');
+  const privacyShield = user.privacyShield !== false;
   return signTokenPayload('ad_s2', {
     uid: String(user._id),
-    email: String(user.email || '').toLowerCase(),
+    email: privacyShield ? '' : rawEmail,
+    emailHash,
+    maskedEmail: user.maskedEmail || (rawEmail ? maskEmailAddress(rawEmail) : ''),
+    groupAlias: user.groupAlias || '',
+    privacyShield,
     name: String(user.displayName || user.handle || 'Creator').slice(0, 40),
     jti: randomBytes(18).toString('base64url'),
     iat: Date.now()
@@ -538,7 +551,7 @@ function setCorsHeaders(req, res, trafficInfo = null) {
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
-    'Content-Type, Authorization, X-Requested-With, Accept, X-Device-Id, X-Client-Ip, X-User-Email, X-User-Name, X-AfterDark-Version, X-AfterDark-Priority, X-AfterDark-Human-Pass, X-AfterDark-Human-Score, CF-Turnstile-Response'
+    'Content-Type, Authorization, X-Requested-With, Accept, X-Device-Id, X-Client-Ip, X-User-Email, X-User-Hash, X-User-Name, X-Auth-Bridge, X-Bridge-Secret, X-AfterDark-Version, X-AfterDark-Priority, X-AfterDark-Human-Pass, X-AfterDark-Human-Score, CF-Turnstile-Response'
   );
   res.setHeader(
     'Access-Control-Expose-Headers',
@@ -644,21 +657,34 @@ async function getCreatorFromRequest(req, db) {
   // Stateless serverless container rehydration ONLY via cryptographically signed HMAC token (never via spoofable headers!)
   if (!user) {
     const verifiedPayload = verifyTokenPayload(rawToken, 'ad_s2');
-    if (verifiedPayload && verifiedPayload.email && verifiedPayload.uid) {
+    if (verifiedPayload && verifiedPayload.uid && (verifiedPayload.email || verifiedPayload.emailHash)) {
       const targetId = /^[a-fA-F0-9]{24}$/.test(String(verifiedPayload.uid))
         ? new ObjectId(String(verifiedPayload.uid))
         : verifiedPayload.uid;
       user =
         (await db.collection('users').findOne({ _id: targetId })) ||
-        (await db.collection('users').findOne({ email: verifiedPayload.email }));
+        (verifiedPayload.email
+          ? await db.collection('users').findOne({ email: verifiedPayload.email })
+          : null) ||
+        (verifiedPayload.emailHash
+          ? await db.collection('users').findOne({ emailHash: verifiedPayload.emailHash })
+          : null);
 
       if (!user) {
         const nowIso = new Date().toISOString();
+        const fallbackEmail =
+          verifiedPayload.email ||
+          verifiedPayload.maskedEmail ||
+          `shield_${String(verifiedPayload.uid).slice(0, 8)}@afterdark.group`;
         await db.collection('users').insertOne({
           _id: targetId,
-          email: verifiedPayload.email,
-          displayName: verifiedPayload.name || verifiedPayload.email.split('@')[0] || 'Creator',
-          handle: verifiedPayload.name || verifiedPayload.email.split('@')[0] || 'Creator',
+          email: fallbackEmail,
+          emailHash: verifiedPayload.emailHash || (verifiedPayload.email ? hashValue(verifiedPayload.email) : ''),
+          maskedEmail: verifiedPayload.maskedEmail || maskEmailAddress(fallbackEmail),
+          groupAlias: verifiedPayload.groupAlias || '',
+          privacyShield: verifiedPayload.privacyShield !== false,
+          displayName: verifiedPayload.name || 'Creator',
+          handle: verifiedPayload.name || 'Creator',
           createdAt: nowIso
         });
         user = await db.collection('users').findOne({ _id: targetId });
@@ -675,9 +701,20 @@ async function getCreatorFromRequest(req, db) {
 
   if (!user) return null;
 
-  // Anti-Contamination Check: If client sent an X-User-Email header, it MUST match the authenticated session's owner!
+  // Anti-Contamination Check: If client sent an X-User-Email or X-User-Hash header, it MUST match the authenticated session's owner!
   const headerEmail = String(req.headers?.['x-user-email'] || '').trim().toLowerCase();
-  if (headerEmail && user.email && headerEmail !== String(user.email).toLowerCase()) {
+  const userMasked = user.maskedEmail || (user.email ? maskEmailAddress(user.email) : '');
+  if (
+    headerEmail &&
+    user.email &&
+    headerEmail !== String(user.email).toLowerCase() &&
+    headerEmail !== userMasked.toLowerCase()
+  ) {
+    return null;
+  }
+  const headerHash = String(req.headers?.['x-user-hash'] || '').trim().toLowerCase();
+  const actualHash = user.emailHash || (user.email ? hashValue(user.email) : '');
+  if (headerHash && actualHash && headerHash !== actualHash) {
     return null;
   }
 
@@ -685,6 +722,10 @@ async function getCreatorFromRequest(req, db) {
     id: user._id.toString(),
     _id: user._id,
     email: user.email,
+    maskedEmail: userMasked,
+    emailHash: actualHash,
+    groupAlias: user.groupAlias || '',
+    privacyShield: Boolean(user.privacyShield),
     displayName: user.displayName || user.handle || 'Jaan'
   };
 }
@@ -1426,6 +1467,18 @@ export default async function handler(req, res) {
       const googleClientId = String(
         process.env.VITE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || cfg.oAuthClientId || ''
       ).trim();
+      const forwardedHost = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim();
+      const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
+      const requestOrigin =
+        forwardedHost && !/^localhost(:\d+)?$/i.test(forwardedHost)
+          ? `${forwardedProto}://${forwardedHost}`.replace('://ais-dev-', '://ais-pre-')
+          : '';
+      const authBridgeOrigin = String(
+        process.env.AUTH_BRIDGE_ORIGIN ||
+          process.env.VITE_AUTH_BRIDGE_ORIGIN ||
+          requestOrigin ||
+          ''
+      ).trim();
       return json(
         res,
         200,
@@ -1437,13 +1490,141 @@ export default async function handler(req, res) {
             projectId,
             appId,
             googleClientId
+          },
+          authBridgeOrigin,
+          googleGroupShield: {
+            enabled: true,
+            privacyMaskDefault: true,
+            policyActive: Boolean(
+              process.env.ALLOWED_GOOGLE_GROUP_EMAILS || process.env.ALLOWED_EMAIL_DOMAINS
+            )
           }
         },
         req
       );
     }
 
-    // HARDENED Google Account Authentication (Cryptographic Firebase RS256 ID Token Verification ONLY!)
+    // Shared helper logic for Privacy-Masked Google Authentication (used by /auth/google and /auth/bridge/complete)
+    async function authenticateVerifiedGoogleClaims(verifiedClaims, { hideEmail = true, groupAlias = '' } = {}) {
+      const email = verifiedClaims.email;
+      const googleUid = verifiedClaims.uid;
+      const photoURL = verifiedClaims.photoURL;
+      const displayName = verifiedClaims.displayName;
+
+      const allowed = isAllowedByGoogleGroupPolicy(email, {
+        allowedGroupEmails: process.env.ALLOWED_GOOGLE_GROUP_EMAILS || '',
+        allowedDomains: process.env.ALLOWED_EMAIL_DOMAINS || ''
+      });
+      if (!allowed) {
+        const policyErr = new Error(
+          'Access restricted: your Google account is not in the configured Google Group or domain allowlist.'
+        );
+        policyErr.statusCode = 403;
+        throw policyErr;
+      }
+
+      const emailHash = hashValue(email);
+      const maskedEmail = maskEmailAddress(email);
+      const cleanGroupAlias = normalizeGoogleGroupEmail(groupAlias);
+      const privacyShield = hideEmail !== false;
+
+      let user =
+        (await db.collection('users').findOne({ googleUid })) ||
+        (await db.collection('users').findOne({ emailHash })) ||
+        (await db.collection('users').findOne({ email }));
+      const nowIso = new Date().toISOString();
+      const resolvedGroupAlias =
+        cleanGroupAlias || user?.groupAlias || derivePrivateGroupHandle(googleUid || emailHash);
+
+      if (!user) {
+        const created = await db.collection('users').insertOne({
+          email,
+          emailHash,
+          maskedEmail,
+          groupAlias: resolvedGroupAlias,
+          privacyShield,
+          displayName,
+          handle: displayName,
+          googleUid,
+          photoURL,
+          authProvider: 'google',
+          emailVerified: true,
+          createdAt: nowIso
+        });
+        user = {
+          _id: created.insertedId,
+          email,
+          emailHash,
+          maskedEmail,
+          groupAlias: resolvedGroupAlias,
+          privacyShield,
+          displayName,
+          handle: displayName,
+          googleUid,
+          photoURL,
+          authProvider: 'google'
+        };
+      } else {
+        await db.collection('users').updateOne(
+          { _id: user._id },
+          {
+            $set: {
+              displayName: user.displayName || displayName,
+              googleUid,
+              emailHash,
+              maskedEmail,
+              groupAlias: resolvedGroupAlias,
+              privacyShield,
+              photoURL: photoURL || user.photoURL || '',
+              authProvider: 'google',
+              emailVerified: true,
+              updatedAt: nowIso
+            }
+          }
+        );
+        user = {
+          ...user,
+          emailHash,
+          maskedEmail,
+          groupAlias: resolvedGroupAlias,
+          privacyShield
+        };
+      }
+
+      const resolvedName = user.displayName || displayName;
+      const sessionToken = issueSignedCreatorToken({
+        _id: user._id,
+        email: user.email,
+        emailHash,
+        maskedEmail,
+        groupAlias: resolvedGroupAlias,
+        privacyShield,
+        displayName: resolvedName
+      });
+      await db.collection('sessions').insertOne({
+        tokenHash: hashValue(sessionToken),
+        userId: user._id,
+        createdAt: nowIso
+      });
+
+      return {
+        sessionToken,
+        user: {
+          id: user._id.toString(),
+          email: privacyShield ? maskedEmail : user.email,
+          maskedEmail,
+          groupAlias: resolvedGroupAlias,
+          emailHash,
+          privacyShield,
+          displayName: resolvedName,
+          handle: resolvedName,
+          photoURL: photoURL || user.photoURL || '',
+          authProvider: 'google'
+        }
+      };
+    }
+
+    // HARDENED Google Account Authentication (Cryptographic Firebase RS256 ID Token Verification + Privacy Masking!)
     // SECURITY: NEVER trusts body.email or body.uid — extracts identity exclusively from verified JWT!
     if (action === 'auth/google' && req.method === 'POST') {
       const rawIdToken = String(body.idToken || '').trim();
@@ -1473,78 +1654,216 @@ export default async function handler(req, res) {
         );
       }
 
-      const email = verifiedClaims.email;
-      const googleUid = verifiedClaims.uid;
-      const photoURL = verifiedClaims.photoURL;
-      const displayName = verifiedClaims.displayName;
-
-      let user = await db.collection('users').findOne({ email });
-      const nowIso = new Date().toISOString();
-
-      if (!user) {
-        const created = await db.collection('users').insertOne({
-          email,
-          displayName,
-          handle: displayName,
-          googleUid,
-          photoURL,
-          authProvider: 'google',
-          emailVerified: true,
-          createdAt: nowIso
+      try {
+        const authResult = await authenticateVerifiedGoogleClaims(verifiedClaims, {
+          hideEmail: body.hideEmail !== false,
+          groupAlias: String(body.groupAlias || '')
         });
-        user = {
-          _id: created.insertedId,
-          email,
-          displayName,
-          handle: displayName,
-          googleUid,
-          photoURL,
-          authProvider: 'google'
-        };
-      } else {
-        await db.collection('users').updateOne(
-          { _id: user._id },
-          {
-            $set: {
-              displayName: user.displayName || displayName,
-              googleUid,
-              photoURL: photoURL || user.photoURL || '',
-              authProvider: 'google',
-              emailVerified: true,
-              updatedAt: nowIso
-            }
-          }
+        return json(res, 200, authResult, req);
+      } catch (authErr) {
+        return json(
+          res,
+          authErr?.statusCode || 403,
+          { error: authErr?.message || 'Google Sign-In blocked by policy.' },
+          req
         );
       }
+    }
 
-      const resolvedName = user.displayName || displayName;
-      const sessionToken = issueSignedCreatorToken({
-        _id: user._id,
-        email: user.email,
-        displayName: resolvedName
-      });
-      await db.collection('sessions').insertOne({
-        tokenHash: hashValue(sessionToken),
-        userId: user._id,
-        createdAt: nowIso
+    // UNIVERSAL CROSS-SITE & ANDROID APK AUTH BRIDGE
+    // Lets any Android APK WebView or any externally published site complete real Firebase Google Auth
+    // on an authorized origin via a one-time cryptographic bridge handoff.
+    if (action === 'auth/bridge/init' && req.method === 'POST') {
+      const bridgeId = `brg_${randomToken(18)}`;
+      const bridgeSecret = randomToken(24);
+      const pairingCode = randomBytes(4).toString('hex').slice(0, 6).toUpperCase();
+      const nowMs = Date.now();
+      const expiresAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
+      const groupAlias = normalizeGoogleGroupEmail(String(body.groupAlias || ''));
+      const hideEmail = body.hideEmail !== false;
+      const clientOrigin = String(body.origin || '').trim().slice(0, 200);
+      const platform = String(body.platform || 'web').trim().slice(0, 40);
+
+      await db.collection('auth_bridges').insertOne({
+        bridgeId,
+        secretHash: hashValue(bridgeSecret),
+        pairingCode,
+        groupAlias,
+        hideEmail,
+        clientOrigin,
+        platform,
+        status: 'pending',
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt
       });
 
       return json(
         res,
-        200,
+        201,
         {
-          sessionToken,
-          user: {
-            id: user._id.toString(),
-            email: user.email,
-            displayName: resolvedName,
-            handle: resolvedName,
-            photoURL: photoURL || user.photoURL || '',
-            authProvider: 'google'
-          }
+          ok: true,
+          bridgeId,
+          bridgeSecret,
+          pairingCode,
+          expiresAt
         },
         req
       );
+    }
+
+    if (action === 'auth/bridge/status' && req.method === 'GET') {
+      const bridgeId = String(url.searchParams.get('bridgeId') || '').trim();
+      if (!bridgeId) {
+        return json(res, 400, { error: 'Bridge ID is required.' }, req);
+      }
+      const bridge = await db.collection('auth_bridges').findOne({ bridgeId });
+      if (!bridge) {
+        return json(res, 404, { error: 'Auth bridge session not found or expired.' }, req);
+      }
+      if (bridge.expiresAt && Date.parse(bridge.expiresAt) < Date.now()) {
+        return json(res, 410, { error: 'Auth bridge session expired. Please request a new sign-in link.' }, req);
+      }
+      return json(
+        res,
+        200,
+        {
+          ok: true,
+          bridgeId: bridge.bridgeId,
+          status: bridge.status,
+          pairingCode: bridge.pairingCode,
+          groupAlias: bridge.groupAlias || '',
+          hideEmail: bridge.hideEmail !== false,
+          expiresAt: bridge.expiresAt
+        },
+        req
+      );
+    }
+
+    if (action === 'auth/bridge/complete' && req.method === 'POST') {
+      const bridgeId = String(body.bridgeId || '').trim();
+      const rawIdToken = String(body.idToken || '').trim();
+      if (!bridgeId || !rawIdToken) {
+        return json(res, 400, { error: 'Bridge ID and verified Firebase ID token are required.' }, req);
+      }
+
+      const bridge = await db.collection('auth_bridges').findOne({ bridgeId });
+      if (!bridge) {
+        return json(res, 404, { error: 'Auth bridge session not found.' }, req);
+      }
+      if (bridge.expiresAt && Date.parse(bridge.expiresAt) < Date.now()) {
+        return json(res, 410, { error: 'Auth bridge session expired. Please restart sign-in from your app.' }, req);
+      }
+      if (bridge.status === 'consumed') {
+        return json(res, 409, { error: 'This auth bridge session was already used.' }, req);
+      }
+
+      let verifiedClaims;
+      try {
+        verifiedClaims = await verifyFirebaseIdToken(rawIdToken);
+      } catch (verifyErr) {
+        return json(
+          res,
+          401,
+          { error: `🔒 Security Shield: ${verifyErr?.message || 'Invalid Firebase ID token.'}` },
+          req
+        );
+      }
+
+      try {
+        const authResult = await authenticateVerifiedGoogleClaims(verifiedClaims, {
+          hideEmail: body.hideEmail !== undefined ? body.hideEmail !== false : bridge.hideEmail !== false,
+          groupAlias: String(body.groupAlias || bridge.groupAlias || '')
+        });
+
+        await db.collection('auth_bridges').updateOne(
+          { bridgeId },
+          {
+            $set: {
+              status: 'completed',
+              sessionToken: authResult.sessionToken,
+              user: authResult.user,
+              completedAt: new Date().toISOString()
+            }
+          }
+        );
+
+        return json(
+          res,
+          200,
+          {
+            ok: true,
+            completed: true,
+            pairingCode: bridge.pairingCode,
+            user: authResult.user
+          },
+          req
+        );
+      } catch (authErr) {
+        return json(
+          res,
+          authErr?.statusCode || 403,
+          { error: authErr?.message || 'Google Sign-In blocked by policy.' },
+          req
+        );
+      }
+    }
+
+    if (action === 'auth/bridge/poll' && req.method === 'GET') {
+      const bridgeId = String(url.searchParams.get('bridgeId') || '').trim();
+      const bridgeSecret = String(
+        req?.headers?.['x-bridge-secret'] || url.searchParams.get('bridgeSecret') || ''
+      ).trim();
+
+      if (!bridgeId || !bridgeSecret) {
+        return json(res, 401, { error: 'Bridge ID and secret are required.' }, req);
+      }
+
+      const bridge = await db.collection('auth_bridges').findOne({ bridgeId });
+      if (!bridge) {
+        return json(res, 404, { error: 'Auth bridge session not found.' }, req);
+      }
+
+      const suppliedHash = hashValue(bridgeSecret);
+      if (
+        !bridge.secretHash ||
+        suppliedHash.length !== bridge.secretHash.length ||
+        !timingSafeEqual(Buffer.from(suppliedHash), Buffer.from(bridge.secretHash))
+      ) {
+        return json(res, 403, { error: 'Invalid auth bridge secret.' }, req);
+      }
+
+      if (bridge.expiresAt && Date.parse(bridge.expiresAt) < Date.now()) {
+        return json(res, 410, { error: 'Auth bridge session expired.' }, req);
+      }
+
+      if (bridge.status === 'pending') {
+        return json(res, 200, { ok: true, status: 'pending', pairingCode: bridge.pairingCode }, req);
+      }
+
+      if (bridge.status === 'completed' && bridge.sessionToken && bridge.user) {
+        const sessionToken = bridge.sessionToken;
+        const safeUser = bridge.user;
+        await db.collection('auth_bridges').updateOne(
+          { bridgeId },
+          {
+            $set: { status: 'consumed', consumedAt: new Date().toISOString() },
+            $unset: { sessionToken: '', user: '' }
+          }
+        );
+        return json(
+          res,
+          200,
+          {
+            ok: true,
+            status: 'completed',
+            sessionToken,
+            user: safeUser
+          },
+          req
+        );
+      }
+
+      return json(res, 410, { error: 'Auth bridge session has already been consumed.' }, req);
     }
 
     if ((action === 'auth/logout' || action === 'logout') && req.method === 'POST') {
@@ -1571,7 +1890,11 @@ export default async function handler(req, res) {
         {
           user: {
             id: creator.id,
-            email: creator.email,
+            email: creator.privacyShield ? creator.maskedEmail : creator.email,
+            maskedEmail: creator.maskedEmail,
+            groupAlias: creator.groupAlias || '',
+            emailHash: creator.emailHash || '',
+            privacyShield: Boolean(creator.privacyShield),
             displayName: creator.displayName,
             handle: creator.displayName
           }

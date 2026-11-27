@@ -494,6 +494,16 @@ function configureAndroidResources() {
             <action android:name="android.intent.action.VIEW" />
             <data android:scheme="bhim" />
         </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="https" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <category android:name="android.intent.category.BROWSABLE" />
+            <data android:scheme="http" />
+        </intent>
     </queries>
 
     <application
@@ -527,6 +537,8 @@ function configureAndroidResources() {
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="${resolvedPackageId}" android:host="payment-callback" />
                 <data android:scheme="afterdark" android:host="payment-callback" />
+                <data android:scheme="${resolvedPackageId}" android:host="auth-callback" />
+                <data android:scheme="afterdark" android:host="auth-callback" />
             </intent-filter>
 
         </activity>

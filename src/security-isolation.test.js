@@ -658,6 +658,77 @@ describe('Account Isolation & Anti-Hijack Security Suite', () => {
     });
     assert.equal(reapproveAfter.status, 410);
   });
+
+  it('13. Universal APK & Cross-Site Auth Bridge issues one-time secrets, rejects forged completion tokens, and publishes bridge origin metadata', async () => {
+    const cfgRes = await invokeApi('GET', '/api/auth/firebase-config');
+    assert.equal(cfgRes.status, 200);
+    assert.equal(cfgRes.body.googleGroupShield?.enabled, true);
+    assert.equal(cfgRes.body.googleGroupShield?.privacyMaskDefault, true);
+    assert.ok(typeof cfgRes.body.authBridgeOrigin === 'string');
+
+    const initRes = await invokeApi('POST', '/api/auth/bridge/init', {
+      body: {
+        origin: 'capacitor://localhost',
+        platform: 'android-apk',
+        hideEmail: true,
+        groupAlias: 'couples@googlegroups.com'
+      },
+      headers: { 'x-device-id': `apk_dev_${suffix}` }
+    });
+    assert.equal(initRes.status, 201);
+    assert.ok(initRes.body.bridgeId.startsWith('brg_'));
+    assert.ok(initRes.body.bridgeSecret.length >= 24);
+    assert.match(initRes.body.pairingCode, /^[A-F0-9]{6}$/);
+
+    const statusRes = await invokeApi(
+      'GET',
+      `/api/auth/bridge/status?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`
+    );
+    assert.equal(statusRes.status, 200);
+    assert.equal(statusRes.body.status, 'pending');
+    assert.equal(statusRes.body.hideEmail, true);
+    assert.equal(statusRes.body.groupAlias, 'couples@googlegroups.com');
+
+    // Poll without secret must fail with 401
+    const pollNoSecret = await invokeApi(
+      'GET',
+      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`
+    );
+    assert.equal(pollNoSecret.status, 401);
+
+    // Poll with wrong secret must fail with 403
+    const pollWrongSecret = await invokeApi(
+      'GET',
+      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`,
+      {
+        headers: { 'x-bridge-secret': 'wrong_secret_value_000000000000' }
+      }
+    );
+    assert.equal(pollWrongSecret.status, 403);
+
+    // Poll with valid secret returns pending before completion
+    const pollValid = await invokeApi(
+      'GET',
+      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`,
+      {
+        headers: { 'x-bridge-secret': initRes.body.bridgeSecret }
+      }
+    );
+    assert.equal(pollValid.status, 200);
+    assert.equal(pollValid.body.status, 'pending');
+
+    // Completing bridge with forged JWT must fail with 401
+    const completeForged = await invokeApi('POST', '/api/auth/bridge/complete', {
+      body: {
+        bridgeId: initRes.body.bridgeId,
+        idToken: 'fake.jwt.token',
+        hideEmail: true,
+        groupAlias: 'couples@googlegroups.com'
+      }
+    });
+    assert.equal(completeForged.status, 401);
+  });
 });
+
 
 
