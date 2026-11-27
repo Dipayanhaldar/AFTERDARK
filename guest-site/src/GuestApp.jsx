@@ -323,6 +323,33 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
     setStage('otp-gate');
   }
 
+  function isExplicitRevocationError(err) {
+    if (!err) return false;
+    if (err.expired === true) return false;
+    if (err.revoked === true) return true;
+    if (err.status === 410 && err.revoked !== false) return true;
+    const msgLower = String(err.message || '').toLowerCase();
+    return (
+      err.status !== 401 &&
+      err.status !== 404 &&
+      (msgLower.includes('revoked') || msgLower.includes('permanently closed'))
+    );
+  }
+
+  function clearStaleGuestSessionOnly() {
+    try {
+      localStorage.removeItem(storageKey);
+      if (connection?.inviteToken) {
+        localStorage.removeItem(`${GUEST_TOKEN_PREFIX}${connection.inviteToken}`);
+      }
+    } catch {
+      // ignore storage errors
+    }
+    setGuestToken('');
+    setConnection(null);
+    setStage('otp-gate');
+  }
+
   async function loadGuestSession(activeGuestToken = guestToken, knownConnection = connection) {
     if (!activeGuestToken && !knownConnection) return false;
     try {
@@ -363,18 +390,18 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       setStage('chat');
       return true;
     } catch (err) {
-      const msgLower = String(err?.message || '').toLowerCase();
-      const isExplicitlyRevoked =
-        err?.revoked === true ||
-        err?.status === 410 ||
-        msgLower.includes('revoked') ||
-        msgLower.includes('permanently closed');
-      if (isExplicitlyRevoked) {
+      if (isExplicitRevocationError(err)) {
         handleRoomRevoked(
           err?.message || 'Your partner revoked access and closed this private room.'
         );
+      } else if (err?.expired === true) {
+        clearStaleGuestSessionOnly();
+        setError(err?.message || 'This invitation has expired. Ask your partner for a fresh link.');
       } else if (err?.status === 401) {
-        setError('Session expired — please re-enter the 6-digit code to reconnect.');
+        clearStaleGuestSessionOnly();
+        if (knownConnection) {
+          setError('Session expired — please re-enter the 6-digit code to reconnect.');
+        }
       }
       return false;
     }
@@ -406,9 +433,17 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
         );
         if (data?.invite?.status === 'revoked') {
           if (mounted) {
+            clearStaleGuestSessionOnly();
             setRevokedError(
               'This QR code and invite link was revoked by your partner and is no longer active.'
             );
+          }
+          return;
+        }
+        if (data?.invite?.status === 'expired') {
+          if (mounted) {
+            clearStaleGuestSessionOnly();
+            setError('This invitation link has expired. Ask your partner to share a fresh link.');
           }
           return;
         }
@@ -437,8 +472,27 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
           }
         }
       } catch (err) {
-        if (String(err.message || '').toLowerCase().includes('revoked') && mounted) {
-          setRevokedError(err.message);
+        if (!mounted) return;
+        if (isExplicitRevocationError(err)) {
+          clearStaleGuestSessionOnly();
+          setRevokedError(
+            err.message ||
+              'This QR code and invite link was revoked by your partner and is no longer active.'
+          );
+          return;
+        }
+        if (err?.expired === true) {
+          clearStaleGuestSessionOnly();
+          setError(
+            err.message || 'This invitation link has expired. Ask your partner for a new link.'
+          );
+          return;
+        }
+        if (err?.status === 404) {
+          clearStaleGuestSessionOnly();
+          setError(
+            err.message || 'Invitation link not found or no longer active. Ask your partner for a fresh link.'
+          );
           return;
         }
       }
@@ -529,14 +583,16 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
           }
         }
       } catch (err) {
-        const msgLower = String(err?.message || '').toLowerCase();
-        if (
-          err?.revoked === true ||
-          err?.status === 410 ||
-          msgLower.includes('revoked') ||
-          msgLower.includes('permanently closed')
-        ) {
-          handleRoomRevoked('Your partner revoked access and closed this private room.');
+        if (isExplicitRevocationError(err)) {
+          handleRoomRevoked(
+            err?.message || 'Your partner revoked access and closed this private room.'
+          );
+        } else if (err?.expired === true) {
+          clearStaleGuestSessionOnly();
+          setError(err?.message || 'This invitation has expired.');
+        } else if (err?.status === 401) {
+          clearStaleGuestSessionOnly();
+          setError('Session expired — please re-enter the 6-digit code to reconnect.');
         }
       } finally {
         pollInFlight = false;
@@ -750,7 +806,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       );
       await loadGuestSession(issuedToken, data.connection);
     } catch (err) {
-      if (err?.revoked || err?.status === 410 || String(err?.message || '').toLowerCase().includes('revoked')) {
+      if (isExplicitRevocationError(err)) {
         handleRoomRevoked(err.message || 'This QR code / invite link was revoked by your partner.');
       } else {
         setError(err.message || 'Invalid OTP. Please check the 6-digit OTP with your partner.');
@@ -781,14 +837,14 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 80);
     } catch (err) {
-      const msgLower = String(err?.message || '').toLowerCase();
-      if (
-        err?.revoked === true ||
-        err?.status === 410 ||
-        msgLower.includes('revoked') ||
-        msgLower.includes('permanently closed')
-      ) {
+      if (isExplicitRevocationError(err)) {
         handleRoomRevoked(err.message || 'Your partner revoked access and closed this private room.');
+      } else if (err?.expired === true) {
+        clearStaleGuestSessionOnly();
+        setError(err.message || 'This invitation has expired.');
+      } else if (err?.status === 401) {
+        clearStaleGuestSessionOnly();
+        setError('Session expired — please re-enter the 6-digit code to reconnect.');
       } else {
         setError(err.message || 'Could not send message. Please try again.');
       }

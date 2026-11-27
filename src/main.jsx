@@ -536,43 +536,25 @@ function App() {
     if (!currentToken) return;
     try {
       const effectiveUser = explicitUser || user || readCachedUser();
-      const effectiveInvite = activeInvite || readCachedInvite(effectiveUser);
-      const queryParams = new URLSearchParams();
+      const cachedInvite = activeInvite || readCachedInvite(effectiveUser);
+      const inviteParams = new URLSearchParams();
       const inviteBelongsToUser =
-        effectiveInvite &&
-        (!effectiveInvite.creatorId ||
+        cachedInvite &&
+        (!cachedInvite.creatorId ||
           !effectiveUser?.id ||
-          String(effectiveInvite.creatorId) === String(effectiveUser.id));
-      if (inviteBelongsToUser) {
-        if (effectiveInvite?.inviteToken) queryParams.set('inviteToken', effectiveInvite.inviteToken);
-        if (effectiveInvite?.verificationCode) queryParams.set('otp', effectiveInvite.verificationCode);
-        if (effectiveInvite?.partnerCustomName || effectiveInvite?.recipientHint) {
-          queryParams.set('hint', effectiveInvite.partnerCustomName || effectiveInvite.recipientHint);
-        }
+          String(cachedInvite.creatorId) === String(effectiveUser.id));
+      if (inviteBelongsToUser && cachedInvite?.inviteToken) {
+        inviteParams.set('inviteToken', cachedInvite.inviteToken);
       }
-      const connBelongsToUser =
-        activeConnection &&
-        effectiveUser?.id &&
-        activeConnection.creatorId &&
-        String(activeConnection.creatorId) === String(effectiveUser.id);
-      if (connBelongsToUser) {
-        if (activeConnection?.id) queryParams.set('connId', activeConnection.id);
-        if (activeConnection?.peerDisplayName) {
-          queryParams.set('peer', activeConnection.peerDisplayName);
-        }
-      }
-      const qs = queryParams.toString();
+      const inviteQs = inviteParams.toString();
 
-      const [meData, currentInviteData, connectionData] = await Promise.all([
-        resilientApiRequest('/me', {}, currentToken).catch(() => null),
-        resilientApiRequest(`/invites/current${qs ? `?${qs}` : ''}`, {}, currentToken).catch(() => ({
-          invite: null
-        })),
-        resilientApiRequest(`/connections${qs ? `?${qs}` : ''}`, {}, currentToken).catch(() => ({
-          connections: []
-        }))
+      const [meResult, inviteResult, connResult] = await Promise.allSettled([
+        resilientApiRequest('/me', {}, currentToken),
+        resilientApiRequest(`/invites/current${inviteQs ? `?${inviteQs}` : ''}`, {}, currentToken),
+        resilientApiRequest('/connections', {}, currentToken)
       ]);
 
+      const meData = meResult.status === 'fulfilled' ? meResult.value : null;
       const resolvedUser = meData?.user || effectiveUser;
       if (resolvedUser) {
         setUser((prev) =>
@@ -596,54 +578,47 @@ function App() {
         }
       }
 
-      if (currentInviteData?.invite && currentInviteData.invite.status !== 'revoked') {
-        const nextInvite =
-          resolvedUser?.id && !currentInviteData.invite.creatorId
-            ? { ...currentInviteData.invite, creatorId: resolvedUser.id }
-            : currentInviteData.invite;
-        setActiveInvite((prev) => stabilizeInviteState(prev, nextInvite));
-      } else if (
-        inviteBelongsToUser &&
-        effectiveInvite?.inviteToken &&
-        effectiveInvite?.verificationCode &&
-        effectiveInvite?.status !== 'revoked' &&
-        currentInviteData?.invite?.status !== 'revoked'
-      ) {
-        const restoredInvite =
-          resolvedUser?.id && !effectiveInvite.creatorId
-            ? { ...effectiveInvite, creatorId: resolvedUser.id }
-            : effectiveInvite;
-        setActiveInvite((prev) => stabilizeInviteState(prev, restoredInvite));
-        // Server cold-started; re-sync the creator's active invite so Guest OTP validation succeeds
-        resilientApiRequest(
-          '/invites/sync',
-          {
-            method: 'POST',
-            body: JSON.stringify(restoredInvite)
-          },
-          currentToken
-        ).catch(() => {});
-      } else if (currentInviteData?.invite?.status === 'revoked') {
-        setActiveInvite(null);
-        try {
-          localStorage.removeItem(INVITE_CACHE_KEY);
-        } catch {
-          // ignore
+      if (inviteResult.status === 'fulfilled') {
+        const currentInviteData = inviteResult.value;
+        if (
+          currentInviteData?.invite &&
+          currentInviteData.invite.status !== 'revoked' &&
+          currentInviteData.invite.status !== 'expired'
+        ) {
+          const nextInvite =
+            resolvedUser?.id && !currentInviteData.invite.creatorId
+              ? { ...currentInviteData.invite, creatorId: resolvedUser.id }
+              : currentInviteData.invite;
+          setActiveInvite((prev) => stabilizeInviteState(prev, nextInvite));
+        } else {
+          // Authoritative server returned no active invite (or flagged revoked):
+          // clear stale localStorage so an old/revoked invite can never override server state.
+          setActiveInvite(null);
+          try {
+            localStorage.removeItem(INVITE_CACHE_KEY);
+          } catch {
+            // ignore
+          }
+          if (currentInviteData?.revoked) {
+            clearCreatorRoomCacheOnly();
+          }
         }
       }
 
-      const list = connectionData?.connections || [];
-      const active = list.find((item) => item.status === 'active') || null;
-      if (active) {
-        const nextConn =
-          resolvedUser?.id && !active.creatorId
-            ? { ...active, creatorId: resolvedUser.id }
-            : active;
-        setActiveConnection((prev) => stabilizeConnectionState(prev, nextConn));
-      } else {
-        setActiveConnection(null);
-        setMessages([]);
-        setPhotos([]);
+      if (connResult.status === 'fulfilled') {
+        const list = connResult.value?.connections || [];
+        const active = list.find((item) => item.status === 'active') || null;
+        if (active) {
+          const nextConn =
+            resolvedUser?.id && !active.creatorId
+              ? { ...active, creatorId: resolvedUser.id }
+              : active;
+          setActiveConnection((prev) => stabilizeConnectionState(prev, nextConn));
+        } else {
+          setActiveConnection(null);
+          setMessages([]);
+          setPhotos([]);
+        }
       }
     } catch {
       // Never log the user out on transient background workspace poll errors
@@ -660,21 +635,16 @@ function App() {
         token: connection.inviteToken || activeInvite?.inviteToken || '',
         otp: connection.verificationCode || activeInvite?.verificationCode || ''
       };
-      const connParams = new URLSearchParams();
-      if (e2eeUrlCtx.token) connParams.set('inviteToken', e2eeUrlCtx.token);
-      if (e2eeUrlCtx.otp) connParams.set('otp', e2eeUrlCtx.otp);
-      if (connection.peerDisplayName) connParams.set('peer', connection.peerDisplayName);
-      const cqs = connParams.toString();
 
       const [msgData, photoData] = await Promise.all([
         resilientApiRequest(
-          `/connections/${connection.id}/messages${cqs ? `?${cqs}` : ''}`,
+          `/connections/${connection.id}/messages`,
           {},
           currentToken,
           e2eeUrlCtx
         ),
         resilientApiRequest(
-          `/connections/${connection.id}/photos${cqs ? `?${cqs}` : ''}`,
+          `/connections/${connection.id}/photos`,
           {},
           currentToken,
           e2eeUrlCtx

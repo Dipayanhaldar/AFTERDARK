@@ -753,5 +753,462 @@ describe('Account Isolation & Anti-Hijack Security Suite', () => {
   });
 });
 
+describe('Priority 1-4 Invitation, OTP, Cold-Start, Isolation & Fail-Secure Suite', () => {
+  const sfx = `${Date.now().toString(36)}_p4`;
+  let creator1Token = '';
+  let creator1Id = '';
+  let creator2Token = '';
+  let activeInviteToken = '';
+  let activeOtp = '';
+  let activeChannelId = '';
+  let activeConnId = '';
+  let activeGuestToken = '';
+  let room2ConnId = '';
+  let room2GuestToken = '';
+
+  it('T1. New invitation creation persists consistent inviteToken, tokenHash, codeHash, verificationCode, and channelId', async () => {
+    const { getLocalDatabase } = await import('../api/local-db.js');
+    const signup = await invokeApi('POST', '/api/auth/signup', {
+      body: {
+        email: `p4_creator1_${sfx}@afterdark.app`,
+        password: 'StrongPassword!2026',
+        displayName: 'Kabir',
+        ageConfirmed: true
+      },
+      headers: { 'x-device-id': `p4_c1_dev_${sfx}` }
+    });
+    assert.equal(signup.status, 201);
+    creator1Token = signup.body.sessionToken;
+    creator1Id = signup.body.user.id;
+
+    const inv = await invokeApi('POST', '/api/invites', {
+      body: {
+        creatorCustomName: 'Kabir',
+        partnerCustomName: 'Tara',
+        recipientHint: 'Tara',
+        deviceId: `p4_c1_dev_${sfx}`
+      },
+      headers: {
+        authorization: `Bearer ${creator1Token}`,
+        'x-device-id': `p4_c1_dev_${sfx}`
+      }
+    });
+    assert.equal(inv.status, 201);
+    activeInviteToken = inv.body.inviteToken;
+    activeOtp = inv.body.verificationCode;
+    activeChannelId = inv.body.channelId;
+    assert.equal(activeOtp.length, 6);
+    assert.ok(activeChannelId.startsWith('chan_'));
+
+    const db = await getLocalDatabase();
+    const doc = await db.collection('invites').findOne({ inviteToken: activeInviteToken });
+    assert.ok(doc, 'Invite must be stored in persistent DB');
+    assert.equal(String(doc.creatorId), creator1Id);
+    assert.equal(doc.verificationCode, activeOtp);
+    assert.equal(doc.channelId, activeChannelId);
+    assert.ok(doc.tokenHash && doc.tokenHash.length === 64, 'tokenHash must be SHA-256 hex');
+    assert.ok(doc.codeHash && doc.codeHash.length === 64, 'codeHash must be SHA-256 hex');
+    assert.equal(doc.connectionId, null);
+    assert.equal(doc.status, 'pending');
+  });
+
+  it('T2. Valid guest invitation lookup succeeds with 200 (never revoked) and unknown token returns 404 (not revoked)', async () => {
+    const validLookup = await invokeApi('GET', `/api/guest/invites/${activeInviteToken}`, {
+      headers: {
+        'x-device-id': `p4_g1_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.11'
+      }
+    });
+    assert.equal(validLookup.status, 200);
+    assert.equal(validLookup.body.invite.status, 'pending');
+    assert.equal(validLookup.body.invite.inviteToken, activeInviteToken);
+    assert.equal(validLookup.body.invite.channelId, activeChannelId);
+    assert.equal(validLookup.body.invite.sameDeviceOrIpBlocked, false);
+    assert.notEqual(validLookup.body.revoked, true);
+
+    const unknownLookup = await invokeApi('GET', `/api/invites/inv_does_not_exist_${sfx}`, {
+      headers: {
+        'x-device-id': `p4_g1_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.11'
+      }
+    });
+    assert.equal(unknownLookup.status, 404);
+    assert.equal(unknownLookup.body.revoked, false);
+  });
+
+  it('T4. Incorrect OTP is rejected with 401 on known invite AND on direct/unknown token without fabricating invites', async () => {
+    const { getLocalDatabase } = await import('../api/local-db.js');
+    const wrongOtp = activeOtp === '111111' ? '222222' : '111111';
+
+    const wrongOnToken = await invokeApi('POST', '/api/guest/verify-otp', {
+      body: {
+        inviteToken: activeInviteToken,
+        verificationCode: wrongOtp,
+        guestDisplayName: 'Tara',
+        deviceId: `p4_wrong_dev_${sfx}`
+      },
+      headers: {
+        'x-device-id': `p4_wrong_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.12'
+      }
+    });
+    assert.equal(wrongOnToken.status, 401);
+
+    const wrongDirect = await invokeApi('POST', '/api/guest/verify-otp', {
+      body: {
+        inviteToken: 'otp-direct',
+        verificationCode: '999999',
+        guestDisplayName: 'Stranger',
+        deviceId: `p4_stranger_dev_${sfx}`
+      },
+      headers: {
+        'x-device-id': `p4_stranger_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.13'
+      }
+    });
+    assert.equal(wrongDirect.status, 401);
+
+    const db = await getLocalDatabase();
+    const fabricated = await db.collection('invites').findOne({ verificationCode: '999999' });
+    assert.equal(fabricated, null, 'Must never fabricate an invite for an unknown OTP');
+  });
+
+  it('T3, T6 & T9. Active invitation survives server cold start, accepts correct OTP, and pairs Creator & Guest across two devices', async () => {
+    const { resetDatabaseCacheForTests, getLocalDatabase } = await import('../api/local-db.js');
+
+    // Simulate a server cold start BEFORE guest verifies OTP
+    resetDatabaseCacheForTests();
+
+    const lookupAfterColdStart = await invokeApi('GET', `/api/invites/${activeInviteToken}`, {
+      headers: {
+        'x-device-id': `p4_g1_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.11'
+      }
+    });
+    assert.equal(lookupAfterColdStart.status, 200);
+    assert.equal(lookupAfterColdStart.body.invite.status, 'pending');
+
+    // Correct OTP accepted on separate Guest device
+    const verifyRes = await invokeApi('POST', '/api/guest/verify-otp', {
+      body: {
+        inviteToken: activeInviteToken,
+        verificationCode: activeOtp,
+        guestDisplayName: 'Tara',
+        deviceId: `p4_g1_dev_${sfx}`,
+        ageConfirmed: true
+      },
+      headers: {
+        'x-device-id': `p4_g1_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.11'
+      }
+    });
+    assert.equal(verifyRes.status, 200);
+    assert.equal(verifyRes.body.paired, true);
+    assert.ok(verifyRes.body.guestSessionToken.startsWith('ad_g2.'));
+    activeGuestToken = verifyRes.body.guestSessionToken;
+    activeConnId = verifyRes.body.connection.id;
+    assert.equal(verifyRes.body.connection.channelId, activeChannelId);
+
+    // Verify invite, connection, and guest_session records are linked consistently
+    const db = await getLocalDatabase();
+    const invDoc = await db.collection('invites').findOne({ inviteToken: activeInviteToken });
+    const connDoc = await db.collection('connections').findOne({ inviteToken: activeInviteToken });
+    const gsDoc = await db.collection('guest_sessions').findOne({ inviteToken: activeInviteToken });
+    assert.equal(invDoc.status, 'active');
+    assert.equal(String(invDoc.connectionId), activeConnId);
+    assert.equal(String(connDoc._id), activeConnId);
+    assert.equal(connDoc.inviteToken, activeInviteToken);
+    assert.equal(connDoc.tokenHash, invDoc.tokenHash);
+    assert.equal(connDoc.codeHash, invDoc.codeHash);
+    assert.equal(connDoc.channelId, activeChannelId);
+    assert.equal(String(gsDoc.connectionId), activeConnId);
+    assert.equal(String(gsDoc.creatorId), creator1Id);
+
+    // Bidirectional messaging across Creator device and Guest device
+    const cSend = await invokeApi('POST', `/api/connections/${activeConnId}/messages`, {
+      body: { body: 'Hello Tara from Device 1' },
+      headers: {
+        authorization: `Bearer ${creator1Token}`,
+        'x-device-id': `p4_c1_dev_${sfx}`
+      }
+    });
+    assert.equal(cSend.status, 201);
+
+    const gSend = await invokeApi('POST', `/api/guest/connections/${activeConnId}/messages`, {
+      body: { body: 'Hey Kabir from Device 2' },
+      headers: {
+        authorization: `Bearer ${activeGuestToken}`,
+        'x-device-id': `p4_g1_dev_${sfx}`
+      }
+    });
+    assert.equal(gSend.status, 201);
+
+    const cRead = await invokeApi('GET', `/api/connections/${activeConnId}/messages`, {
+      headers: {
+        authorization: `Bearer ${creator1Token}`,
+        'x-device-id': `p4_c1_dev_${sfx}`
+      }
+    });
+    assert.equal(cRead.status, 200);
+    assert.ok(cRead.body.messages.some((m) => m.body === 'Hey Kabir from Device 2'));
+
+    const gRead = await invokeApi('GET', `/api/guest/connections/${activeConnId}/messages`, {
+      headers: {
+        authorization: `Bearer ${activeGuestToken}`,
+        'x-device-id': `p4_g1_dev_${sfx}`
+      }
+    });
+    assert.equal(gRead.status, 200);
+    assert.ok(gRead.body.messages.some((m) => m.body === 'Hello Tara from Device 1'));
+  });
+
+  it('T8. Guest session persists across server cold starts and missing/bad guest token returns 401 without "revoked" wording', async () => {
+    const { resetDatabaseCacheForTests } = await import('../api/local-db.js');
+    resetDatabaseCacheForTests();
+
+    const meRes = await invokeApi('GET', '/api/guest/me', {
+      headers: {
+        authorization: `Bearer ${activeGuestToken}`,
+        'x-device-id': `p4_g1_dev_${sfx}`
+      }
+    });
+    assert.equal(meRes.status, 200);
+    assert.equal(meRes.body.connection.id, activeConnId);
+    assert.equal(meRes.body.connection.guestDisplayName, 'Tara');
+
+    const badGuestRes = await invokeApi('GET', '/api/guest/me', {
+      headers: {
+        authorization: 'Bearer ad_g2.invalid.signature',
+        'x-device-id': `p4_g1_dev_${sfx}`
+      }
+    });
+    assert.equal(badGuestRes.status, 401);
+    assert.equal(badGuestRes.body.revoked, false);
+    assert.doesNotMatch(String(badGuestRes.body.error || ''), /revoked/i);
+  });
+
+  it('T10. Strict room isolation blocks cross-room message, photo, date, and key access between Room 1 and Room 2', async () => {
+    const signup2 = await invokeApi('POST', '/api/auth/signup', {
+      body: {
+        email: `p4_creator2_${sfx}@afterdark.app`,
+        password: 'StrongPassword!2026',
+        displayName: 'Rohan',
+        ageConfirmed: true
+      },
+      headers: { 'x-device-id': `p4_c2_dev_${sfx}` }
+    });
+    assert.equal(signup2.status, 201);
+    creator2Token = signup2.body.sessionToken;
+
+    const inv2 = await invokeApi('POST', '/api/invites', {
+      body: {
+        creatorCustomName: 'Rohan',
+        partnerCustomName: 'Sana',
+        deviceId: `p4_c2_dev_${sfx}`
+      },
+      headers: {
+        authorization: `Bearer ${creator2Token}`,
+        'x-device-id': `p4_c2_dev_${sfx}`
+      }
+    });
+    assert.equal(inv2.status, 201);
+
+    const approve2 = await invokeApi('POST', '/api/guest/verify-otp', {
+      body: {
+        inviteToken: inv2.body.inviteToken,
+        verificationCode: inv2.body.verificationCode,
+        guestDisplayName: 'Sana',
+        deviceId: `p4_g2_dev_${sfx}`
+      },
+      headers: {
+        'x-device-id': `p4_g2_dev_${sfx}`,
+        'x-forwarded-for': '198.51.100.22'
+      }
+    });
+    assert.equal(approve2.status, 200);
+    room2ConnId = approve2.body.connection.id;
+    room2GuestToken = approve2.body.guestSessionToken;
+    assert.notEqual(room2ConnId, activeConnId);
+
+    // Room 2 Creator cannot read or post into Room 1
+    const c2ReadR1 = await invokeApi('GET', `/api/connections/${activeConnId}/messages`, {
+      headers: { authorization: `Bearer ${creator2Token}`, 'x-device-id': `p4_c2_dev_${sfx}` }
+    });
+    assert.equal(c2ReadR1.status, 403);
+
+    const c2PostR1 = await invokeApi('POST', `/api/connections/${activeConnId}/messages`, {
+      body: { body: 'Cross-room injection attempt' },
+      headers: { authorization: `Bearer ${creator2Token}`, 'x-device-id': `p4_c2_dev_${sfx}` }
+    });
+    assert.equal(c2PostR1.status, 403);
+
+    // Room 2 Guest cannot read or post into Room 1
+    const g2ReadR1 = await invokeApi('GET', `/api/guest/connections/${activeConnId}/messages`, {
+      headers: { authorization: `Bearer ${room2GuestToken}`, 'x-device-id': `p4_g2_dev_${sfx}` }
+    });
+    assert.equal(g2ReadR1.status, 403);
+
+    const g2PostR1 = await invokeApi('POST', `/api/guest/connections/${activeConnId}/messages`, {
+      body: { body: 'Cross-room guest injection attempt' },
+      headers: { authorization: `Bearer ${room2GuestToken}`, 'x-device-id': `p4_g2_dev_${sfx}` }
+    });
+    assert.equal(g2PostR1.status, 403);
+  });
+
+  it('T5. Expired OTP & invitation link are rejected with 410 expired (NOT falsely marked revoked)', async () => {
+    const { getLocalDatabase } = await import('../api/local-db.js');
+
+    // Create a 3rd creator with an invitation and expire it in DB
+    const signup3 = await invokeApi('POST', '/api/auth/signup', {
+      body: {
+        email: `p4_creator3_${sfx}@afterdark.app`,
+        password: 'StrongPassword!2026',
+        displayName: 'Vikram',
+        ageConfirmed: true
+      },
+      headers: { 'x-device-id': `p4_c3_dev_${sfx}` }
+    });
+    assert.equal(signup3.status, 201);
+
+    const inv3 = await invokeApi('POST', '/api/invites', {
+      body: {
+        creatorCustomName: 'Vikram',
+        partnerCustomName: 'Nisha',
+        deviceId: `p4_c3_dev_${sfx}`
+      },
+      headers: {
+        authorization: `Bearer ${signup3.body.sessionToken}`,
+        'x-device-id': `p4_c3_dev_${sfx}`
+      }
+    });
+    assert.equal(inv3.status, 201);
+
+    // Expire the invitation in persistent storage
+    const db = await getLocalDatabase();
+    await db.collection('invites').updateOne(
+      { inviteToken: inv3.body.inviteToken },
+      { $set: { expiresAt: new Date(Date.now() - 60_000).toISOString() } }
+    );
+
+    const expiredLookup = await invokeApi('GET', `/api/invites/${inv3.body.inviteToken}`, {
+      headers: { 'x-device-id': `p4_g3_dev_${sfx}`, 'x-forwarded-for': '198.51.100.33' }
+    });
+    assert.equal(expiredLookup.status, 410);
+    assert.equal(expiredLookup.body.expired, true);
+    assert.equal(expiredLookup.body.revoked, false);
+
+    const expiredVerify = await invokeApi('POST', '/api/guest/verify-otp', {
+      body: {
+        inviteToken: inv3.body.inviteToken,
+        verificationCode: inv3.body.verificationCode,
+        guestDisplayName: 'Nisha',
+        deviceId: `p4_g3_dev_${sfx}`
+      },
+      headers: { 'x-device-id': `p4_g3_dev_${sfx}`, 'x-forwarded-for': '198.51.100.33' }
+    });
+    assert.equal(expiredVerify.status, 410);
+    assert.equal(expiredVerify.body.expired, true);
+    assert.equal(expiredVerify.body.revoked, false);
+  });
+
+  it('T7. Revoked invitation writes tokenHash tombstones, rejects lookup/OTP/sync resurrection, and tells creator to purge stale localStorage', async () => {
+    const { getLocalDatabase } = await import('../api/local-db.js');
+
+    const revokeRes = await invokeApi('POST', '/api/invites/revoke', {
+      body: { inviteToken: activeInviteToken, connectionId: activeConnId },
+      headers: {
+        authorization: `Bearer ${creator1Token}`,
+        'x-device-id': `p4_c1_dev_${sfx}`
+      }
+    });
+    assert.equal(revokeRes.status, 200);
+    assert.equal(revokeRes.body.revoked, true);
+
+    const db = await getLocalDatabase();
+    const invDoc = await db.collection('invites').findOne({ inviteToken: activeInviteToken });
+    const tombByHash = await db.collection('revoked_rooms').findOne({ tokenHash: invDoc.tokenHash });
+    assert.ok(tombByHash, 'revoked_rooms must include tokenHash tombstone');
+
+    // Stale creator localStorage querying /api/invites/current?inviteToken=<revoked> gets { invite: null, revoked: true }
+    const currentCheck = await invokeApi(
+      'GET',
+      `/api/invites/current?inviteToken=${encodeURIComponent(activeInviteToken)}`,
+      { headers: { authorization: `Bearer ${creator1Token}` } }
+    );
+    assert.equal(currentCheck.status, 200);
+    assert.equal(currentCheck.body.invite, null);
+    assert.equal(currentCheck.body.revoked, true);
+
+    // Attempting to resurrect revoked invite via /api/invites/sync is blocked with 410
+    const syncAttempt = await invokeApi('POST', '/api/invites/sync', {
+      body: { inviteToken: activeInviteToken, verificationCode: activeOtp },
+      headers: { authorization: `Bearer ${creator1Token}` }
+    });
+    assert.equal(syncAttempt.status, 410);
+    assert.equal(syncAttempt.body.revoked, true);
+
+    // Guest lookup & OTP verify & /guest/me all return 410 revoked: true
+    const revLookup = await invokeApi('GET', `/api/guest/invites/${activeInviteToken}`, {
+      headers: { 'x-device-id': `p4_g1_dev_${sfx}`, 'x-forwarded-for': '198.51.100.11' }
+    });
+    assert.equal(revLookup.status, 410);
+    assert.equal(revLookup.body.revoked, true);
+
+    const revGuestMe = await invokeApi('GET', '/api/guest/me', {
+      headers: {
+        authorization: `Bearer ${activeGuestToken}`,
+        'x-device-id': `p4_g1_dev_${sfx}`
+      }
+    });
+    assert.equal(revGuestMe.status, 410);
+    assert.equal(revGuestMe.body.revoked, true);
+  });
+
+  it('T11. Production fail-secure guards return HTTP 503 when AFTERDARK_SESSION_SECRET or MONGODB_URI is missing', async () => {
+    const { resetDatabaseCacheForTests } = await import('../api/local-db.js');
+    const prevVercel = process.env.VERCEL;
+    const prevSecret = process.env.AFTERDARK_SESSION_SECRET;
+    const prevMongo = process.env.MONGODB_URI;
+
+    try {
+      process.env.VERCEL = '1';
+      delete process.env.AFTERDARK_SESSION_SECRET;
+      delete process.env.MONGODB_URI;
+      resetDatabaseCacheForTests();
+
+      // 1. Missing AFTERDARK_SESSION_SECRET in Vercel production must fail securely with 503
+      const missingSecretRes = await invokeApi('GET', '/api/me', {
+        headers: { authorization: 'Bearer ad_s2.fake.sig' }
+      });
+      assert.equal(missingSecretRes.status, 503);
+      assert.equal(missingSecretRes.body.code, 'MISSING_SESSION_SECRET');
+
+      // 2. Short weak AFTERDARK_SESSION_SECRET (< 32 chars) must fail with 503
+      process.env.AFTERDARK_SESSION_SECRET = 'too_short_secret';
+      const weakSecretRes = await invokeApi('GET', '/api/me', {
+        headers: { authorization: 'Bearer ad_s2.fake.sig' }
+      });
+      assert.equal(weakSecretRes.status, 503);
+      assert.equal(weakSecretRes.body.code, 'WEAK_SESSION_SECRET');
+
+      // 3. Strong secret set, but missing MONGODB_URI in Vercel serverless must fail securely with 503 (never fall back to /tmp)
+      process.env.AFTERDARK_SESSION_SECRET = 'a_valid_production_secret_with_more_than_32_characters_0123456789';
+      resetDatabaseCacheForTests();
+      const missingMongoRes = await invokeApi('GET', `/api/invites/${activeInviteToken}`);
+      assert.equal(missingMongoRes.status, 503);
+      assert.equal(missingMongoRes.body.code, 'MONGODB_REQUIRED');
+    } finally {
+      if (prevVercel === undefined) delete process.env.VERCEL;
+      else process.env.VERCEL = prevVercel;
+      if (prevSecret === undefined) delete process.env.AFTERDARK_SESSION_SECRET;
+      else process.env.AFTERDARK_SESSION_SECRET = prevSecret;
+      if (prevMongo === undefined) delete process.env.MONGODB_URI;
+      else process.env.MONGODB_URI = prevMongo;
+      resetDatabaseCacheForTests();
+    }
+  });
+});
+
+
 
 

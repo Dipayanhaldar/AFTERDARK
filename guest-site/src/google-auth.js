@@ -24,8 +24,6 @@ function resolveStaticFirebaseConfig() {
     apiKey: String(env.VITE_FIREBASE_API_KEY || '').trim(),
     authDomain: String(env.VITE_FIREBASE_AUTH_DOMAIN || '').trim(),
     projectId: String(env.VITE_FIREBASE_PROJECT_ID || '').trim(),
-    storageBucket: String(env.VITE_FIREBASE_STORAGE_BUCKET || '').trim(),
-    messagingSenderId: String(env.VITE_FIREBASE_MESSAGING_SENDER_ID || '').trim(),
     appId: String(env.VITE_FIREBASE_APP_ID || '').trim()
   };
 }
@@ -104,8 +102,8 @@ export async function startGoogleAuthBridge(
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   const bridgeOrigin = resolveAuthBridgeOrigin({
     currentOrigin,
-    apiOrigin: envObj.VITE_API_BASE_URL || envObj.VITE_PRIMARY_APP_URL || runtimeAuthBridgeOrigin,
-    configuredBridgeOrigin: envObj.VITE_AUTH_BRIDGE_ORIGIN || runtimeAuthBridgeOrigin,
+    apiOrigin: envObj.VITE_API_BASE_URL || runtimeAuthBridgeOrigin,
+    configuredBridgeOrigin: runtimeAuthBridgeOrigin,
     fallbackOrigin: getPublicOrigin()
   });
   const initRes = await apiFn('/auth/bridge/init', {

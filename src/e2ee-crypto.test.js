@@ -194,16 +194,67 @@ test('verifyGuestSixDigitOtp validates 6-digit OTP format, cryptographic commitm
     /Invalid 6-digit OTP/i
   );
 
-  // Valid 6-digit OTP + valid signature completes linking cleanly (or falls back to offline E2EE session when backend is unreachable in unit test env)
-  const linked = await verifyGuestSixDigitOtp({
-    inviteToken,
-    guestDisplayName: 'Trisha',
-    verificationCode: otp,
-    otpSignature: validSig,
-    hostName: 'Jaan'
-  });
-  assert.equal(Boolean(linked && linked.connection), true);
-  assert.equal(linked.connection.verificationCode, otp);
+  // Valid 6-digit OTP + valid signature calls authoritative /api/guest/verify-otp and never fakes an offline room
+  const originalFetch = globalThis.fetch;
+  let capturedUrl = '';
+  let capturedBody = null;
+  try {
+    globalThis.fetch = async (url, init) => {
+      capturedUrl = String(url);
+      capturedBody = init?.body ? JSON.parse(init.body) : null;
+      return new Response(
+        JSON.stringify({
+          status: 'active',
+          paired: true,
+          channelId: 'chan_inv_couple_tes',
+          guestSessionToken: 'ad_g2.mock_signed.sig',
+          connection: {
+            id: 'conn_mock_1',
+            channelId: 'chan_inv_couple_tes',
+            inviteToken,
+            verificationCode: otp,
+            creatorDisplayName: 'Jaan',
+            guestDisplayName: 'Trisha',
+            status: 'active'
+          }
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const linked = await verifyGuestSixDigitOtp({
+      inviteToken,
+      guestDisplayName: 'Trisha',
+      verificationCode: otp,
+      otpSignature: validSig,
+      hostName: 'Jaan'
+    });
+    assert.match(capturedUrl, /\/api\/guest\/verify-otp$/);
+    assert.equal(capturedBody.inviteToken, inviteToken);
+    assert.equal(capturedBody.verificationCode, otp);
+    assert.equal(Boolean(linked && linked.connection), true);
+    assert.equal(linked.connection.verificationCode, otp);
+
+    // When authoritative server rejects with 401, verifyGuestSixDigitOtp MUST reject (never fall back to localStorage)
+    globalThis.fetch = async () =>
+      new Response(JSON.stringify({ error: 'Invalid 6-digit OTP.' }), {
+        status: 401,
+        headers: { 'content-type': 'application/json' }
+      });
+    await assert.rejects(
+      () =>
+        verifyGuestSixDigitOtp({
+          inviteToken,
+          guestDisplayName: 'Trisha',
+          verificationCode: otp,
+          otpSignature: validSig,
+          hostName: 'Jaan'
+        }),
+      /Invalid 6-digit OTP/i
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });
 
 test('AD_E2EE_V2 ECDH P-256 + HKDF-SHA256 + AES-256-GCM encrypts with AAD binding and derives matching 30-digit Safety Numbers', async () => {

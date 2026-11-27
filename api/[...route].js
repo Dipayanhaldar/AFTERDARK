@@ -9,7 +9,7 @@ import {
 } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { promisify } from 'node:util';
-import { getLocalDatabase, ObjectId } from './local-db.js';
+import { getLocalDatabase, getActiveStorageMode, ObjectId } from './local-db.js';
 import { brandCatalog, CITY_PROFILES, analyzeChatContextLocally } from '../src/commerce-data.js';
 import {
   APP_VERSION,
@@ -192,19 +192,33 @@ function sanitizePublicJwk(jwk) {
   return { kty: 'EC', crv: 'P-256', x: jwk.x.slice(0, 128), y: jwk.y.slice(0, 128), ext: true };
 }
 
-async function isRoomRevoked(db, { inviteToken = '', connectionId = '', channelId = '' } = {}) {
+async function isRoomRevoked(
+  db,
+  { inviteToken = '', tokenHash = '', connectionId = '', channelId = '' } = {}
+) {
+  const cleanToken = String(inviteToken || '').trim();
+  const resolvedTokenHash = String(tokenHash || (cleanToken ? hashValue(cleanToken) : '')).trim();
+  const cleanConnId = String(connectionId || '').trim();
+  const cleanChannel = String(
+    channelId || (cleanToken ? buildChannelId(cleanToken, cleanConnId) : '')
+  ).trim();
+
   const clauses = [];
-  if (inviteToken) clauses.push({ inviteToken: String(inviteToken) });
-  if (connectionId) clauses.push({ connectionId: String(connectionId) });
-  if (channelId) clauses.push({ channelId: String(channelId) });
+  if (cleanToken) clauses.push({ inviteToken: cleanToken });
+  if (resolvedTokenHash) clauses.push({ tokenHash: resolvedTokenHash });
+  if (cleanConnId) clauses.push({ connectionId: cleanConnId });
+  if (cleanChannel) clauses.push({ channelId: cleanChannel });
   if (clauses.length === 0) return false;
 
   const tombstone = await db.collection('revoked_rooms').findOne({ $or: clauses });
   if (tombstone) return true;
 
-  if (inviteToken) {
+  if (cleanToken || resolvedTokenHash) {
+    const invClauses = [];
+    if (cleanToken) invClauses.push({ inviteToken: cleanToken });
+    if (resolvedTokenHash) invClauses.push({ tokenHash: resolvedTokenHash });
     const revInvite = await db.collection('invites').findOne({
-      inviteToken: String(inviteToken),
+      $or: invClauses,
       status: 'revoked'
     });
     if (revInvite) return true;
@@ -229,10 +243,16 @@ async function purgeAndRevokeRooms(db, { creatorId = null, inviteToken = '', con
 
   const invOr = [];
   if (creatorId) invOr.push({ creatorId });
-  if (inviteToken) invOr.push({ inviteToken: String(inviteToken) });
+  if (inviteToken) {
+    invOr.push({ inviteToken: String(inviteToken) });
+    invOr.push({ tokenHash: hashValue(String(inviteToken)) });
+  }
   if (channelId) invOr.push({ channelId: String(channelId) });
   for (const c of matchedConns) {
-    if (c.inviteToken) invOr.push({ inviteToken: c.inviteToken });
+    if (c.inviteToken) {
+      invOr.push({ inviteToken: c.inviteToken });
+      invOr.push({ tokenHash: hashValue(c.inviteToken) });
+    }
   }
 
   const matchedInvites = invOr.length
@@ -248,8 +268,11 @@ async function purgeAndRevokeRooms(db, { creatorId = null, inviteToken = '', con
   if (channelId) revokedChannels.add(String(channelId));
 
   for (const inv of matchedInvites) {
-    if (inv.inviteToken) revokedTokens.add(String(inv.inviteToken));
-    if (inv.channelId) revokedChannels.add(String(inv.channelId));
+    if (inv.inviteToken) {
+      revokedTokens.add(String(inv.inviteToken));
+      revokedChannels.add(inv.channelId || buildChannelId(inv.inviteToken, inv._id?.toString()));
+    }
+    if (inv.connectionId) revokedConnIds.add(String(inv.connectionId));
   }
   for (const c of matchedConns) {
     revokedConnIds.add(c._id.toString());
@@ -271,24 +294,28 @@ async function purgeAndRevokeRooms(db, { creatorId = null, inviteToken = '', con
     );
   }
 
-  // Record tombstones so revoked rooms can NEVER be resurrected on cold start
+  // Record idempotent tombstones (including tokenHash) so revoked rooms can NEVER be resurrected
   for (const tok of revokedTokens) {
-    await db.collection('revoked_rooms').insertOne({
-      inviteToken: tok,
-      revokedAt: nowIso
-    });
+    const tHash = hashValue(tok);
+    await db.collection('revoked_rooms').updateOne(
+      { inviteToken: tok },
+      { $setOnInsert: { inviteToken: tok, tokenHash: tHash, revokedAt: nowIso } },
+      { upsert: true }
+    );
   }
   for (const cid of revokedConnIds) {
-    await db.collection('revoked_rooms').insertOne({
-      connectionId: cid,
-      revokedAt: nowIso
-    });
+    await db.collection('revoked_rooms').updateOne(
+      { connectionId: cid },
+      { $setOnInsert: { connectionId: cid, revokedAt: nowIso } },
+      { upsert: true }
+    );
   }
   for (const ch of revokedChannels) {
-    await db.collection('revoked_rooms').insertOne({
-      channelId: ch,
-      revokedAt: nowIso
-    });
+    await db.collection('revoked_rooms').updateOne(
+      { channelId: ch },
+      { $setOnInsert: { channelId: ch, revokedAt: nowIso } },
+      { upsert: true }
+    );
   }
 
   // Permanently wipe guest sessions, messages, photos, and dates for revoked rooms
@@ -318,17 +345,43 @@ async function purgeAndRevokeRooms(db, { creatorId = null, inviteToken = '', con
 // =========================================================================
 // CRYPTOGRAPHIC SESSION SIGNING & BRUTE-FORCE INTRUSION SHIELD
 // =========================================================================
-const SESSION_SIGNING_KEY = createHash('sha256')
-  .update(
-    String(
-      process.env.AFTERDARK_SESSION_SECRET ||
-        process.env.SESSION_SECRET ||
-        process.env.VERCEL_GIT_COMMIT_SHA ||
-        process.env.RENDER_GIT_COMMIT ||
-        'afterdark_hmac_256_v2_isolated_vault'
-    )
-  )
-  .digest();
+// Ephemeral process-local key used ONLY in non-production local dev/test when
+// AFTERDARK_SESSION_SECRET is unset (never a hardcoded literal!).
+const EPHEMERAL_DEV_SIGNING_KEY = randomBytes(32);
+
+function isProductionRuntime() {
+  return (
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    process.env.NODE_ENV === 'production'
+  );
+}
+
+export function getSessionSigningKey() {
+  const configuredSecret = String(process.env.AFTERDARK_SESSION_SECRET || '').trim();
+  if (configuredSecret) {
+    if (isProductionRuntime() && configuredSecret.length < 32) {
+      const err = new Error(
+        'Server misconfiguration: AFTERDARK_SESSION_SECRET must be at least 32 characters in production.'
+      );
+      err.statusCode = 503;
+      err.code = 'WEAK_SESSION_SECRET';
+      throw err;
+    }
+    return createHash('sha256').update(configuredSecret).digest();
+  }
+
+  if (isProductionRuntime()) {
+    const err = new Error(
+      'Server misconfiguration: AFTERDARK_SESSION_SECRET environment variable is required in production.'
+    );
+    err.statusCode = 503;
+    err.code = 'MISSING_SESSION_SECRET';
+    throw err;
+  }
+
+  return EPHEMERAL_DEV_SIGNING_KEY;
+}
 
 const securityFailures = new Map();
 
@@ -378,9 +431,10 @@ function sanitizeInputValue(val) {
 }
 
 function signTokenPayload(prefix, payloadObj) {
+  const signingKey = getSessionSigningKey();
   const payloadB64 = Buffer.from(JSON.stringify(payloadObj), 'utf8').toString('base64url');
   const dataToSign = `${prefix}.${payloadB64}`;
-  const sigB64 = createHmac('sha256', SESSION_SIGNING_KEY).update(dataToSign).digest('base64url');
+  const sigB64 = createHmac('sha256', signingKey).update(dataToSign).digest('base64url');
   return `${dataToSign}.${sigB64}`;
 }
 
@@ -389,7 +443,8 @@ function verifyTokenPayload(rawToken, expectedPrefix) {
   const parts = rawToken.split('.');
   if (parts.length !== 3 || parts[0] !== expectedPrefix) return null;
   const [prefix, payloadB64, sigB64] = parts;
-  const expectedSigB64 = createHmac('sha256', SESSION_SIGNING_KEY)
+  const signingKey = getSessionSigningKey();
+  const expectedSigB64 = createHmac('sha256', signingKey)
     .update(`${prefix}.${payloadB64}`)
     .digest('base64url');
   if (sigB64.length !== expectedSigB64.length) return null;
@@ -425,6 +480,8 @@ function issueSignedCreatorToken(user) {
 function issueSignedGuestToken({
   connectionId,
   inviteToken,
+  channelId = '',
+  creatorId = '',
   verificationCode,
   guestDeviceId,
   guestDisplayName,
@@ -433,6 +490,8 @@ function issueSignedGuestToken({
   return signTokenPayload('ad_g2', {
     cid: String(connectionId),
     inv: String(inviteToken || ''),
+    ch: String(channelId || buildChannelId(inviteToken, String(connectionId || ''))),
+    uid: creatorId ? String(creatorId) : '',
     otp: String(verificationCode || '').slice(0, 6),
     otpHash: hashValue(String(verificationCode || '')),
     dev: String(guestDeviceId || ''),
@@ -740,9 +799,12 @@ async function getGuestFromRequest(req, db) {
 
   // Check revocation tombstones FIRST so a revoked room can NEVER be resurrected or accessed!
   if (verifiedGuest) {
-    const tokenChannel = buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(verifiedGuest.cid || ''));
+    const tokenChannel =
+      verifiedGuest.ch ||
+      buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(verifiedGuest.cid || ''));
     const revoked = await isRoomRevoked(db, {
       inviteToken: verifiedGuest.inv || '',
+      tokenHash: verifiedGuest.inv ? hashValue(verifiedGuest.inv) : '',
       connectionId: verifiedGuest.cid ? String(verifiedGuest.cid) : '',
       channelId: tokenChannel
     });
@@ -765,16 +827,31 @@ async function getGuestFromRequest(req, db) {
         ? new ObjectId(String(guestSession.connectionId))
         : guestSession.connectionId;
     connection = await db.collection('connections').findOne({ _id: connectionId });
-  } else if (verifiedGuest && verifiedGuest.cid) {
-    // Check if the invite was explicitly revoked before looking up / rehydrating
+  }
+
+  // Cold-start rehydration: if guest_sessions or connections doc is missing on a cold instance,
+  // verify against persistent invites & revoked_rooms and rehydrate preserving creatorId & channelId.
+  if (!connection && verifiedGuest && verifiedGuest.cid) {
+    let existingInvite = null;
     if (verifiedGuest.inv) {
-      const existingInvite = await db.collection('invites').findOne({
+      existingInvite = await db.collection('invites').findOne({
         $or: [{ inviteToken: verifiedGuest.inv }, { tokenHash: hashValue(verifiedGuest.inv) }]
       });
       if (existingInvite && existingInvite.status === 'revoked') {
         return {
           revoked: true,
           error: 'This private room has been revoked and permanently closed by your partner.'
+        };
+      }
+      if (
+        existingInvite &&
+        existingInvite.status === 'pending' &&
+        existingInvite.expiresAt &&
+        new Date(existingInvite.expiresAt).getTime() < Date.now()
+      ) {
+        return {
+          expired: true,
+          error: 'This invitation has expired. Please ask your partner for a fresh link.'
         };
       }
     }
@@ -789,25 +866,37 @@ async function getGuestFromRequest(req, db) {
       });
     }
 
-    // Serverless cold-start rehydration: if the guest holds a cryptographically signed ad_g2 token
-    // and NO revocation tombstone exists (checked above), rehydrate the active room cleanly
-    // instead of falsely claiming "QR Code & Link Revoked" across cold instances!
     if (!connection) {
       const nowIso = new Date().toISOString();
-      const channelId = buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(cid));
+      const channelId =
+        existingInvite?.channelId ||
+        verifiedGuest.ch ||
+        buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(cid));
+      const resolvedCreatorId =
+        existingInvite?.creatorId ||
+        (verifiedGuest.uid && /^[a-fA-F0-9]{24}$/.test(String(verifiedGuest.uid))
+          ? new ObjectId(String(verifiedGuest.uid))
+          : verifiedGuest.uid || null);
       const rehydratedDoc = {
         _id: cid,
-        creatorId: null,
-        creatorDisplayName: verifiedGuest.creator || 'Your Partner',
-        guestDisplayName: verifiedGuest.name || 'Meri Jaan',
-        guestDeviceId: verifiedGuest.dev || '',
-        recipientHint: verifiedGuest.name || 'Meri Jaan',
-        inviteToken: verifiedGuest.inv || '',
-        verificationCode: verifiedGuest.otp || '',
+        creatorId: resolvedCreatorId,
+        creatorDisplayName:
+          existingInvite?.creatorDisplayName || verifiedGuest.creator || 'Your Partner',
+        guestDisplayName: verifiedGuest.name || existingInvite?.guestDisplayName || 'Meri Jaan',
+        guestDeviceId: verifiedGuest.dev || existingInvite?.guestDeviceId || '',
+        recipientHint: existingInvite?.recipientHint || verifiedGuest.name || 'Meri Jaan',
+        inviteId: existingInvite?._id || null,
+        inviteToken: existingInvite?.inviteToken || verifiedGuest.inv || '',
+        tokenHash:
+          existingInvite?.tokenHash || (verifiedGuest.inv ? hashValue(verifiedGuest.inv) : ''),
+        verificationCode: existingInvite?.verificationCode || verifiedGuest.otp || '',
+        codeHash:
+          existingInvite?.codeHash || (verifiedGuest.otp ? hashValue(verifiedGuest.otp) : ''),
         channelId,
+        creatorPublicKeyJwk: existingInvite?.creatorPublicKeyJwk || null,
         status: 'active',
-        createdAt: nowIso,
-        approvedAt: nowIso
+        createdAt: existingInvite?.approvedAt || nowIso,
+        approvedAt: existingInvite?.approvedAt || nowIso
       };
       await db.collection('connections').updateOne(
         { _id: cid },
@@ -815,6 +904,12 @@ async function getGuestFromRequest(req, db) {
         { upsert: true }
       );
       connection = await db.collection('connections').findOne({ _id: cid });
+      if (existingInvite && !existingInvite.connectionId && connection) {
+        await db.collection('invites').updateOne(
+          { _id: existingInvite._id },
+          { $set: { connectionId: connection._id, channelId, status: 'active' } }
+        );
+      }
     }
 
     if (connection && connection.status === 'active') {
@@ -854,6 +949,7 @@ async function getGuestFromRequest(req, db) {
 
   const connRevoked = await isRoomRevoked(db, {
     inviteToken: connection.inviteToken || '',
+    tokenHash: connection.tokenHash || (connection.inviteToken ? hashValue(connection.inviteToken) : ''),
     connectionId: connection._id.toString(),
     channelId: connection.channelId || ''
   });
@@ -1004,6 +1100,8 @@ export default async function handler(req, res) {
   }
 
   try {
+    // Fail securely in production if mandatory session signing secret or persistent MongoDB is missing
+    getSessionSigningKey();
     const db = await getLocalDatabase();
     const url = new URL(req.url || '/api', 'http://localhost:3000');
     const parts = url.pathname
@@ -1038,6 +1136,7 @@ export default async function handler(req, res) {
           versionTag: APP_VERSION_TAG,
           codename: APP_VERSION_CODENAME,
           service: 'afterdark-hyderabad-couples',
+          storage: getActiveStorageMode(),
           e2ee: 'ECDH-P256-HKDF-AES-256-GCM',
           indianBrandsCount: brandCatalog.length,
           traffic: trafficInfo
@@ -1501,27 +1600,19 @@ export default async function handler(req, res) {
       );
     }
 
-    // Public Firebase Client Config Discovery (reads provisioned firebase-applet-config.json; never exposes server secrets)
+    // Public Firebase Client Config Discovery (reads VITE_FIREBASE_* or provisioned firebase-applet-config.json; never exposes server secrets)
     if (action === 'auth/firebase-config' && req.method === 'GET') {
       const cfg = loadFirebaseAppletConfig();
-      const apiKey = String(
-        process.env.VITE_FIREBASE_API_KEY || process.env.FIREBASE_API_KEY || cfg.apiKey || ''
-      ).trim();
+      const apiKey = String(process.env.VITE_FIREBASE_API_KEY || cfg.apiKey || '').trim();
       const projectId = String(
         process.env.VITE_FIREBASE_PROJECT_ID || process.env.FIREBASE_PROJECT_ID || cfg.projectId || ''
       ).trim();
       const authDomain = String(
         process.env.VITE_FIREBASE_AUTH_DOMAIN ||
-          process.env.FIREBASE_AUTH_DOMAIN ||
           cfg.authDomain ||
           (projectId ? `${projectId}.firebaseapp.com` : '')
       ).trim();
-      const appId = String(
-        process.env.VITE_FIREBASE_APP_ID || process.env.FIREBASE_APP_ID || cfg.appId || ''
-      ).trim();
-      const googleClientId = String(
-        process.env.VITE_GOOGLE_CLIENT_ID || process.env.GOOGLE_CLIENT_ID || cfg.oAuthClientId || ''
-      ).trim();
+      const appId = String(process.env.VITE_FIREBASE_APP_ID || cfg.appId || '').trim();
       const forwardedHost = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '').trim();
       const forwardedProto = String(req?.headers?.['x-forwarded-proto'] || 'https').split(',')[0].trim();
       const requestOrigin =
@@ -1529,10 +1620,7 @@ export default async function handler(req, res) {
           ? `${forwardedProto}://${forwardedHost}`.replace('://ais-dev-', '://ais-pre-')
           : '';
       const authBridgeOrigin = String(
-        process.env.AUTH_BRIDGE_ORIGIN ||
-          process.env.VITE_AUTH_BRIDGE_ORIGIN ||
-          requestOrigin ||
-          ''
+        process.env.AUTH_BRIDGE_ORIGIN || requestOrigin || ''
       ).trim();
       return json(
         res,
@@ -1543,8 +1631,7 @@ export default async function handler(req, res) {
             apiKey,
             authDomain,
             projectId,
-            appId,
-            googleClientId
+            appId
           },
           authBridgeOrigin,
           googleGroupShield: {
@@ -1966,51 +2053,59 @@ export default async function handler(req, res) {
       if (!creator) return json(res, 401, { error: 'Please sign in first.' }, req);
 
       const tokenHint = String(url.searchParams.get('inviteToken') || '').trim();
-      const otpHint = String(url.searchParams.get('otp') || '')
-        .replace(/\D/g, '')
-        .slice(0, 6);
+      let existing = await db.collection('invites').findOne(
+        {
+          creatorId: creator._id,
+          status: { $in: ['pending', 'active'] }
+        },
+        { sort: { createdAt: -1 } }
+      );
 
-      let existing = await db.collection('invites').findOne({
-        creatorId: creator._id,
-        status: { $in: ['pending', 'active'] }
-      });
+      // Automatically transition expired pending invites so they never appear active
+      if (
+        existing &&
+        existing.status === 'pending' &&
+        existing.expiresAt &&
+        new Date(existing.expiresAt).getTime() < Date.now()
+      ) {
+        await db.collection('invites').updateOne(
+          { _id: existing._id },
+          { $set: { status: 'expired', expiredAt: new Date().toISOString() } }
+        );
+        existing = null;
+      }
 
-      if (!existing && tokenHint && otpHint.length === 6) {
-        const byToken = await db.collection('invites').findOne({ inviteToken: tokenHint });
-        if (!byToken) {
-          const nowIso = new Date().toISOString();
-          await db.collection('invites').insertOne({
-            inviteToken: tokenHint,
-            tokenHash: hashValue(tokenHint),
-            verificationCode: otpHint,
-            codeHash: hashValue(otpHint),
-            creatorId: creator._id,
-            creatorDisplayName: creator.displayName,
-            recipientHint: url.searchParams.get('hint') || 'Meri Jaan',
-            status: 'pending',
-            createdAt: nowIso,
-            expiresAt: new Date(Date.now() + 7 * 86400000).toISOString()
-          });
-          existing = await db.collection('invites').findOne({
-            creatorId: creator._id,
-            status: { $in: ['pending', 'active'] }
-          });
-        } else if (!byToken.creatorId && verifyOtpMatchesInvite(byToken, otpHint)) {
-          await db.collection('invites').updateOne(
-            { _id: byToken._id, creatorId: null },
-            { $set: { creatorId: creator._id } }
-          );
-          existing = await db.collection('invites').findOne({ _id: byToken._id });
+      if (existing) {
+        const revoked = await isRoomRevoked(db, {
+          inviteToken: existing.inviteToken,
+          tokenHash: existing.tokenHash || hashValue(existing.inviteToken),
+          connectionId: existing.connectionId ? String(existing.connectionId) : '',
+          channelId: existing.channelId || buildChannelId(existing.inviteToken, existing._id?.toString())
+        });
+        if (revoked) {
+          existing = null;
         }
       }
+
+      const hintRevoked =
+        !existing && tokenHint
+          ? await isRoomRevoked(db, {
+              inviteToken: tokenHint,
+              tokenHash: hashValue(tokenHint),
+              channelId: buildChannelId(tokenHint)
+            })
+          : false;
 
       return json(
         res,
         200,
         {
+          revoked: hintRevoked,
           invite: existing
             ? {
                 inviteToken: existing.inviteToken,
+                channelId: existing.channelId || buildChannelId(existing.inviteToken, existing._id?.toString()),
+                connectionId: existing.connectionId ? String(existing.connectionId) : null,
                 verificationCode: existing.verificationCode,
                 creatorId: creator.id,
                 creatorDisplayName: existing.creatorDisplayName || creator.displayName,
@@ -2061,41 +2156,105 @@ export default async function handler(req, res) {
       const verificationCode = String(body.verificationCode || body.inviteCode || '')
         .replace(/\D/g, '')
         .slice(0, 6);
+      if (!inviteToken || verificationCode.length !== 6) {
+        return json(res, 400, { error: 'Valid inviteToken and 6-digit verificationCode are required.' }, req);
+      }
+
+      const tokenHash = hashValue(inviteToken);
+      const channelId = buildChannelId(inviteToken);
+      // NEVER let stale client localStorage resurrect a revoked room!
+      const wasRevoked = await isRoomRevoked(db, {
+        inviteToken,
+        tokenHash,
+        channelId
+      });
+      if (wasRevoked) {
+        return json(
+          res,
+          410,
+          { revoked: true, error: 'This invitation was revoked and cannot be restored.' },
+          req
+        );
+      }
+
+      const existing = await db.collection('invites').findOne({
+        $or: [{ inviteToken }, { tokenHash }]
+      });
+      if (existing) {
+        if (existing.status === 'revoked') {
+          return json(
+            res,
+            410,
+            { revoked: true, error: 'This invitation was revoked and cannot be restored.' },
+            req
+          );
+        }
+        if (existing.creatorId && String(existing.creatorId) !== String(creator._id)) {
+          return json(res, 403, { error: 'Access denied to another creator’s invitation.' }, req);
+        }
+        return json(res, 200, { ok: true, status: existing.status }, req);
+      }
+
+      // Only allow syncing if the invitation has not already expired and creator has no other active invite
+      if (body.expiresAt && new Date(body.expiresAt).getTime() < Date.now()) {
+        return json(res, 410, { expired: true, error: 'This invitation has expired.' }, req);
+      }
+
+      const otherActive = await db.collection('invites').findOne({
+        creatorId: creator._id,
+        status: { $in: ['pending', 'active'] }
+      });
+      if (otherActive) {
+        return json(res, 200, { ok: true, existingInviteToken: otherActive.inviteToken }, req);
+      }
+
       const recipientHint = String(body.recipientHint || 'Meri Jaan').trim();
       const creatorDisplayName =
         creator.displayName || String(body.creatorDisplayName || 'Tumhari Jaan').trim();
-
-      if (inviteToken && verificationCode.length === 6) {
-        const existing = await db.collection('invites').findOne({ inviteToken });
-        const creatorIp = getClientIp(req, body);
-        const creatorDeviceId = getRequestDeviceId(req, body);
-        if (!existing) {
-          await db.collection('invites').insertOne({
-            inviteToken,
-            tokenHash: hashValue(inviteToken),
-            verificationCode,
-            codeHash: hashValue(verificationCode),
-            creatorId: creator._id,
-            creatorIp,
-            creatorDeviceId,
-            creatorDisplayName,
-            recipientHint,
-            creatorCustomName: body.creatorCustomName || creatorDisplayName,
-            partnerCustomName: body.partnerCustomName || recipientHint,
-            themeId: body.themeId || 'charminar',
-            emblemStyle: body.emblemStyle || 'dil',
-            status: 'pending',
-            createdAt: new Date().toISOString(),
-            expiresAt: body.expiresAt || new Date(Date.now() + 7 * 86400000).toISOString()
-          });
-        }
-      }
+      const creatorIp = getClientIp(req, body);
+      const creatorDeviceId = getRequestDeviceId(req, body);
+      await db.collection('invites').insertOne({
+        inviteToken,
+        tokenHash,
+        verificationCode,
+        codeHash: hashValue(verificationCode),
+        channelId,
+        connectionId: null,
+        creatorId: creator._id,
+        creatorIp,
+        creatorDeviceId,
+        creatorDisplayName,
+        recipientHint,
+        creatorCustomName: body.creatorCustomName || creatorDisplayName,
+        partnerCustomName: body.partnerCustomName || recipientHint,
+        themeId: body.themeId || 'charminar',
+        emblemStyle: body.emblemStyle || 'dil',
+        status: 'pending',
+        createdAt: new Date().toISOString(),
+        expiresAt: body.expiresAt || new Date(Date.now() + 7 * 86400000).toISOString()
+      });
       return json(res, 200, { ok: true }, req);
     }
 
     if (action === 'invites' && req.method === 'POST') {
       const creator = await getCreatorFromRequest(req, db);
       if (!creator) return json(res, 401, { error: 'Please sign in first.' }, req);
+
+      // Clean up any expired pending invite for this creator before checking single-active rule
+      const existingPending = await db.collection('invites').findOne({
+        creatorId: creator._id,
+        status: 'pending'
+      });
+      if (
+        existingPending &&
+        existingPending.expiresAt &&
+        new Date(existingPending.expiresAt).getTime() < Date.now()
+      ) {
+        await db.collection('invites').updateOne(
+          { _id: existingPending._id },
+          { $set: { status: 'expired', expiredAt: new Date().toISOString() } }
+        );
+      }
 
       // STRICT NO-DOUBLE-DATING CHECK: Only 1 active/pending Invite + QR allowed at a time!
       const existingInvite = await db.collection('invites').findOne({
@@ -2117,6 +2276,9 @@ export default async function handler(req, res) {
             invite: existingInvite
               ? {
                   inviteToken: existingInvite.inviteToken,
+                  channelId:
+                    existingInvite.channelId ||
+                    buildChannelId(existingInvite.inviteToken, existingInvite._id?.toString()),
                   verificationCode: existingInvite.verificationCode,
                   creatorId: creator.id,
                   creatorDisplayName: existingInvite.creatorDisplayName,
@@ -2142,7 +2304,10 @@ export default async function handler(req, res) {
       const emblemStyle = String(body.emblemStyle || 'dil');
 
       const inviteToken = randomToken(24);
+      const tokenHash = hashValue(inviteToken);
       const verificationCode = String(randomInt(100000, 999999));
+      const codeHash = hashValue(verificationCode);
+      const channelId = buildChannelId(inviteToken);
       const nowIso = new Date().toISOString();
       const expiresAt = new Date(Date.now() + 7 * 86400000).toISOString();
       const creatorIp = getClientIp(req, body);
@@ -2152,9 +2317,11 @@ export default async function handler(req, res) {
 
       await db.collection('invites').insertOne({
         inviteToken,
-        tokenHash: hashValue(inviteToken),
+        tokenHash,
         verificationCode,
-        codeHash: hashValue(verificationCode),
+        codeHash,
+        channelId,
+        connectionId: null,
         creatorId: creator._id,
         creatorIp,
         creatorDeviceId,
@@ -2175,6 +2342,7 @@ export default async function handler(req, res) {
         201,
         {
           inviteToken,
+          channelId,
           verificationCode,
           invite: inviteToken,
           inviteCode: verificationCode,
@@ -2197,37 +2365,47 @@ export default async function handler(req, res) {
     }
 
     // Public Invite Preview for Guest Site: GET /api/invites/:token or GET /api/guest/invites/:token
-    // Strictly matches ONLY the exact inviteToken and blocks Same-Device or 3rd-Person intrusion!
+    // Strictly checks revoked_rooms tombstones, expiration, and exact inviteToken / tokenHash.
     const isGetInvitePreview =
       req.method === 'GET' &&
       ((parts[0] === 'invites' && parts[1] && parts.length === 2 && parts[1] !== 'current') ||
         (parts[0] === 'guest' && parts[1] === 'invites' && parts[2] && parts.length === 3));
     if (isGetInvitePreview) {
       const rawToken = (parts[0] === 'guest' ? parts[2] : parts[1]).trim();
-      const invite = await db.collection('invites').findOne({
-        $or: [{ inviteToken: rawToken }, { tokenHash: hashValue(rawToken) }]
+      const rawTokenHash = hashValue(rawToken);
+      const rawChannelId = buildChannelId(rawToken);
+
+      // 1. Check authoritative revocation tombstones FIRST
+      const tombstoneRevoked = await isRoomRevoked(db, {
+        inviteToken: rawToken,
+        tokenHash: rawTokenHash,
+        channelId: rawChannelId
       });
-
-      const guestDeviceId = getRequestDeviceId(req);
-      const urlCreatorDev = String(url.searchParams.get('cdev') || '').trim();
-
-      if (!invite) {
-        const sameDev = Boolean(guestDeviceId && urlCreatorDev && guestDeviceId === urlCreatorDev);
+      if (tombstoneRevoked) {
         return json(
           res,
-          200,
+          410,
           {
-            invite: {
-              status: 'pending',
-              actualStatus: 'pending',
-              ownInvite: sameDev,
-              sameDeviceOrIpBlocked: sameDev,
-              blockReason: sameDev
-                ? '🚫 Same-Device Blocked: One device cannot chat with itself! You generated this link on this device. Send the QR or link to your partner’s phone.'
-                : '',
-              creatorDisplayName: url.searchParams.get('creator') || 'Your Partner',
-              recipientHint: url.searchParams.get('hint') || 'Meri Jaan'
-            }
+            revoked: true,
+            error: 'This Couple QR Code & Invite Link has been revoked by the creator.',
+            invite: { status: 'revoked' }
+          },
+          req
+        );
+      }
+
+      const invite = await db.collection('invites').findOne({
+        $or: [{ inviteToken: rawToken }, { tokenHash: rawTokenHash }]
+      });
+
+      if (!invite) {
+        return json(
+          res,
+          404,
+          {
+            revoked: false,
+            error: 'Invitation not found or no longer active. Please ask your partner for a fresh link.',
+            invite: null
           },
           req
         );
@@ -2238,6 +2416,7 @@ export default async function handler(req, res) {
           res,
           410,
           {
+            revoked: true,
             error: 'This Couple QR Code & Invite Link has been revoked by the creator.',
             invite: { status: 'revoked' }
           },
@@ -2245,6 +2424,31 @@ export default async function handler(req, res) {
         );
       }
 
+      if (
+        invite.status === 'expired' ||
+        (invite.expiresAt && new Date(invite.expiresAt).getTime() < Date.now())
+      ) {
+        if (invite.status !== 'expired') {
+          await db.collection('invites').updateOne(
+            { _id: invite._id },
+            { $set: { status: 'expired', expiredAt: new Date().toISOString() } }
+          );
+        }
+        return json(
+          res,
+          410,
+          {
+            revoked: false,
+            expired: true,
+            error: 'This invitation and 6-digit OTP have expired. Ask your partner to generate a fresh QR & OTP.',
+            invite: { status: 'expired', expiresAt: invite.expiresAt }
+          },
+          req
+        );
+      }
+
+      const guestDeviceId = getRequestDeviceId(req);
+      const urlCreatorDev = String(url.searchParams.get('cdev') || '').trim();
       const effectiveCreatorDev = invite.creatorDeviceId || urlCreatorDev;
       const isSameDevice = Boolean(
         guestDeviceId && effectiveCreatorDev && guestDeviceId === effectiveCreatorDev
@@ -2262,6 +2466,8 @@ export default async function handler(req, res) {
         200,
         {
           invite: {
+            inviteToken: invite.inviteToken,
+            channelId: invite.channelId || buildChannelId(invite.inviteToken, invite._id?.toString()),
             status: invite.status === 'active' ? 'active' : 'pending',
             actualStatus: invite.status,
             ownInvite: isSameDevice,
@@ -2335,64 +2541,114 @@ export default async function handler(req, res) {
         );
       }
 
-      // Step 1: Look up the Host's generated session by inviteToken (if provided)
+      // Step 1: Resolve authoritative invite from persistent DB.
+      // If a specific inviteToken was supplied and exists (or has a revocation tombstone),
+      // bind strictly to that token — never fall through to another room on wrong OTP or revocation!
       let invite = null;
-      if (rawToken && rawToken !== 'otp-direct') {
+      const isDirectOtpEntry = !rawToken || rawToken === 'otp-direct';
+      if (!isDirectOtpEntry) {
+        const rawTokenHash = hashValue(rawToken);
+        const tokenWasRevoked = await isRoomRevoked(db, {
+          inviteToken: rawToken,
+          tokenHash: rawTokenHash,
+          channelId: buildChannelId(rawToken)
+        });
+        if (tokenWasRevoked) {
+          return json(
+            res,
+            410,
+            {
+              revoked: true,
+              error: 'This QR code / invite link was revoked by your partner and is no longer active.'
+            },
+            req
+          );
+        }
         invite = await db.collection('invites').findOne({
-          $or: [{ inviteToken: rawToken }, { tokenHash: hashValue(rawToken) }]
+          $or: [{ inviteToken: rawToken }, { tokenHash: rawTokenHash }]
         });
       }
 
-      // Step 2: If invite was not found by token (or guest used direct 6-digit OTP entry,
-      // or guest had a stale URL tab open and typed a newly generated 6-digit OTP),
-      // look up the Host's active/pending session by the 6-digit verificationCode!
-      if (
-        !invite ||
-        invite.status === 'revoked' ||
-        (invite.expiresAt && new Date(invite.expiresAt).getTime() < Date.now()) ||
-        !verifyOtpMatchesInvite(invite, suppliedOtp)
-      ) {
+      // Step 2: Only if direct OTP entry OR the URL token was not found in DB (and not revoked),
+      // look up an authoritative invite in DB matching the exact 6-digit codeHash / verificationCode.
+      if (!invite) {
+        const suppliedCodeHash = hashValue(suppliedOtp);
         const otpMatches = await db
           .collection('invites')
           .find({
-            $or: [
-              { verificationCode: suppliedOtp },
-              { codeHash: hashValue(suppliedOtp) }
-            ]
+            $or: [{ codeHash: suppliedCodeHash }, { verificationCode: suppliedOtp }]
           })
           .sort({ createdAt: -1 })
           .toArray();
         const activeOtpMatch = otpMatches.find(
           (i) => i.status === 'pending' || i.status === 'active'
         );
-        if (activeOtpMatch) {
-          invite = activeOtpMatch;
-        } else if (!invite && otpMatches[0]) {
-          invite = otpMatches[0];
-        }
+        invite = activeOtpMatch || otpMatches[0] || null;
       }
 
-      if (invite && invite.status === 'revoked') {
+      // Never fabricate an invite when none exists in authoritative storage!
+      if (!invite) {
+        recordSecurityFailure(otpLockoutKey);
         return json(
           res,
-          410,
-          { error: 'This QR code / invite link was revoked by your partner and is no longer active.' },
+          401,
+          {
+            error:
+              'Invalid invite link or 6-digit OTP! Please enter the exact 6-digit code shown on your partner’s screen.'
+          },
           req
         );
       }
 
-      if (invite && invite.expiresAt && new Date(invite.expiresAt).getTime() < Date.now()) {
+      // Check authoritative revocation status & tombstones
+      const resolvedChannelId =
+        invite.channelId || buildChannelId(invite.inviteToken, invite._id?.toString());
+      const inviteIsRevoked =
+        invite.status === 'revoked' ||
+        (await isRoomRevoked(db, {
+          inviteToken: invite.inviteToken,
+          tokenHash: invite.tokenHash || hashValue(invite.inviteToken),
+          connectionId: invite.connectionId ? String(invite.connectionId) : '',
+          channelId: resolvedChannelId
+        }));
+      if (inviteIsRevoked) {
         return json(
           res,
           410,
-          { error: 'This Couple OTP has expired. Ask your partner to generate a fresh QR & OTP.' },
+          {
+            revoked: true,
+            error: 'This QR code / invite link was revoked by your partner and is no longer active.'
+          },
+          req
+        );
+      }
+
+      // Check expiration (distinct from revocation!)
+      if (
+        invite.status === 'expired' ||
+        (invite.expiresAt && new Date(invite.expiresAt).getTime() < Date.now())
+      ) {
+        if (invite.status !== 'expired') {
+          await db.collection('invites').updateOne(
+            { _id: invite._id },
+            { $set: { status: 'expired', expiredAt: new Date().toISOString() } }
+          );
+        }
+        return json(
+          res,
+          410,
+          {
+            revoked: false,
+            expired: true,
+            error: 'This Couple OTP has expired. Ask your partner to generate a fresh QR & OTP.'
+          },
           req
         );
       }
 
       // Step 3: Enforce Same-Device Security Block (unless Reviewer / Partner Test Mode is explicitly enabled)
       const allowSameDeviceTest = Boolean(body.allowSameDeviceTest);
-      const effectiveCreatorDev = invite?.creatorDeviceId || String(body.creatorDeviceId || '').trim();
+      const effectiveCreatorDev = invite.creatorDeviceId || String(body.creatorDeviceId || '').trim();
       if (
         !allowSameDeviceTest &&
         guestDeviceId &&
@@ -2410,46 +2666,18 @@ export default async function handler(req, res) {
         );
       }
 
-      // Step 4: Validate the Guest's 6-digit entry code against the Host's generated session!
-      if (invite && !verifyOtpMatchesInvite(invite, suppliedOtp)) {
+      // Step 4: Validate the Guest's 6-digit OTP against the authoritative invite codeHash (constant-time)
+      if (!verifyOtpMatchesInvite(invite, suppliedOtp)) {
         recordSecurityFailure(otpLockoutKey);
         return json(
           res,
           401,
-          { error: 'Invalid 6-digit OTP! Please enter the exact 6-digit code shown on your partner’s screen.' },
+          {
+            error:
+              'Invalid 6-digit OTP! Please enter the exact 6-digit code shown on your partner’s screen.'
+          },
           req
         );
-      }
-
-      // Step 4b: If server cold-started and invite wasn't in DB, rehydrate from inviteToken + 6-digit OTP
-      // (Supports both full invite link tokens AND direct 6-digit OTP entry on guest-site)
-      if (!invite) {
-        const expectedSig = String(body.expectedSignature || '').trim();
-        const isDirectOtpEntry = !rawToken || rawToken === 'otp-direct';
-        if (!isDirectOtpEntry && expectedSig && !verifyOtpSignature(suppliedOtp, rawToken, expectedSig)) {
-          recordSecurityFailure(otpLockoutKey);
-          return json(
-            res,
-            401,
-            { error: 'Invalid 6-digit OTP for this invite link. Please check the OTP with your partner!' },
-            req
-          );
-        }
-
-        const effectiveRehydratedToken = isDirectOtpEntry ? `otp_${suppliedOtp}` : rawToken;
-        const insertedInvite = await db.collection('invites').insertOne({
-          inviteToken: effectiveRehydratedToken,
-          tokenHash: hashValue(effectiveRehydratedToken),
-          verificationCode: suppliedOtp,
-          codeHash: hashValue(suppliedOtp),
-          creatorId: null,
-          creatorDisplayName: hintCreatorName,
-          recipientHint: guestDisplayName,
-          status: 'pending',
-          createdAt: new Date().toISOString(),
-          expiresAt: new Date(Date.now() + 7 * 86400000).toISOString()
-        });
-        invite = await db.collection('invites').findOne({ _id: insertedInvite.insertedId });
       }
 
       // Step 5: Anti-Intrusion / No 3rd-Person Entry Check!
@@ -2473,9 +2701,11 @@ export default async function handler(req, res) {
 
       clearSecurityFailures(otpLockoutKey);
 
-      // Step 6: Pair Guest & Host into the shared Secure Chat Channel
-      const effectiveInviteToken = invite.inviteToken || rawToken;
-      const channelId = buildChannelId(effectiveInviteToken, invite._id?.toString());
+      // Step 6: Pair Guest & Host into the shared Secure Chat Channel with 100% consistent identifiers
+      const effectiveInviteToken = invite.inviteToken;
+      const effectiveTokenHash = invite.tokenHash || hashValue(effectiveInviteToken);
+      const effectiveCodeHash = invite.codeHash || hashValue(suppliedOtp);
+      const channelId = resolvedChannelId;
       let connection = null;
 
       if (invite.connectionId) {
@@ -2520,7 +2750,11 @@ export default async function handler(req, res) {
             $set: {
               guestDisplayName: guestDisplayName || connection.guestDisplayName,
               guestDeviceId: connection.guestDeviceId || guestDeviceId || '',
+              inviteId: connection.inviteId || invite._id,
+              inviteToken: effectiveInviteToken,
+              tokenHash: effectiveTokenHash,
               verificationCode: suppliedOtp,
+              codeHash: effectiveCodeHash,
               channelId,
               creatorId: connection.creatorId || invite.creatorId || null,
               ...(guestPublicKeyJwk ? { guestPublicKeyJwk } : {}),
@@ -2530,6 +2764,19 @@ export default async function handler(req, res) {
             }
           }
         );
+        if (!invite.connectionId || invite.status !== 'active') {
+          await db.collection('invites').updateOne(
+            { _id: invite._id },
+            {
+              $set: {
+                status: 'active',
+                connectionId: connection._id,
+                channelId,
+                guestDeviceId: connection.guestDeviceId || guestDeviceId || ''
+              }
+            }
+          );
+        }
         connection = await db.collection('connections').findOne({ _id: connection._id });
       } else {
         const creatorId =
@@ -2548,7 +2795,9 @@ export default async function handler(req, res) {
           recipientHint: invite.recipientHint || guestDisplayName,
           inviteId: invite._id,
           inviteToken: effectiveInviteToken,
+          tokenHash: effectiveTokenHash,
           verificationCode: suppliedOtp,
+          codeHash: effectiveCodeHash,
           channelId,
           creatorPublicKeyJwk: invite.creatorPublicKeyJwk || null,
           guestPublicKeyJwk,
@@ -2607,6 +2856,8 @@ export default async function handler(req, res) {
       const guestSessionToken = issueSignedGuestToken({
         connectionId: connection._id,
         inviteToken: effectiveInviteToken,
+        channelId,
+        creatorId: connection.creatorId ? String(connection.creatorId) : '',
         verificationCode: suppliedOtp,
         guestDeviceId: connection.guestDeviceId || guestDeviceId || '',
         guestDisplayName: connection.guestDisplayName || guestDisplayName,
@@ -2615,8 +2866,12 @@ export default async function handler(req, res) {
       await db.collection('guest_sessions').insertOne({
         tokenHash: hashValue(guestSessionToken),
         connectionId: connection._id,
+        creatorId: connection.creatorId || invite.creatorId || null,
+        inviteId: invite._id || connection.inviteId || null,
         inviteToken: effectiveInviteToken,
+        inviteTokenHash: effectiveTokenHash,
         verificationCode: suppliedOtp,
+        codeHash: effectiveCodeHash,
         channelId,
         guestDeviceId: connection.guestDeviceId || guestDeviceId || '',
         guestDisplayName: connection.guestDisplayName || guestDisplayName,
@@ -2653,11 +2908,19 @@ export default async function handler(req, res) {
       if (guestCtx?.revoked) {
         return json(res, 410, { revoked: true, error: guestCtx.error }, req);
       }
+      if (guestCtx?.expired) {
+        return json(res, 410, { expired: true, revoked: false, error: guestCtx.error }, req);
+      }
       if (guestCtx?.intrusionBlocked) {
         return json(res, 403, { error: guestCtx.error }, req);
       }
-      if (!guestCtx) {
-        return json(res, 401, { error: 'Guest session not active or revoked.' }, req);
+      if (!guestCtx || !guestCtx.connection) {
+        return json(
+          res,
+          401,
+          { revoked: false, error: 'Guest session expired or not found. Please enter the 6-digit OTP to pair.' },
+          req
+        );
       }
       const formatted = formatConnectionForGuest(guestCtx.connection);
       return json(
@@ -2682,6 +2945,9 @@ export default async function handler(req, res) {
       if (guestCtx?.revoked) {
         return json(res, 410, { revoked: true, error: guestCtx.error }, req);
       }
+      if (guestCtx?.expired) {
+        return json(res, 410, { expired: true, revoked: false, error: guestCtx.error }, req);
+      }
       if (guestCtx?.intrusionBlocked) {
         return json(res, 403, { error: guestCtx.error }, req);
       }
@@ -2689,7 +2955,7 @@ export default async function handler(req, res) {
         return json(
           res,
           401,
-          { error: '🔒 Unauthorized guest session. Please verify the 6-digit OTP first.' },
+          { revoked: false, error: '🔒 Unauthorized guest session. Please verify the 6-digit OTP first.' },
           req
         );
       }
@@ -2989,6 +3255,9 @@ export default async function handler(req, res) {
 
           await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
+            ownerCreatorId: connection.creatorId ? String(connection.creatorId) : '',
+            inviteToken: String(connection.inviteToken || ''),
             senderRole: 'guest',
             senderName,
             body: `🕯️ ${senderName} planned an upcoming date: "${title}" at ${location}! Tap below to add it directly to Google Calendar ♥`,
@@ -3047,6 +3316,8 @@ export default async function handler(req, res) {
           await db.collection('messages').insertOne({
             connectionId: connId,
             channelId: roomChannelId,
+            ownerCreatorId: connection.creatorId ? String(connection.creatorId) : '',
+            inviteToken: String(connection.inviteToken || ''),
             senderRole: 'guest',
             senderName,
             body: caption ? `📸 ${caption}` : `📸 Shared a private photo`,
@@ -3069,92 +3340,26 @@ export default async function handler(req, res) {
     }
 
     if (action === 'connections' && req.method === 'GET') {
-      const tokenHint = String(url.searchParams.get('inviteToken') || '').trim();
-      const otpHint = String(url.searchParams.get('otp') || '')
-        .replace(/\D/g, '')
-        .slice(0, 6);
-
-      // Only allow cold-start invite/connection rehydration when tokenHint + otpHint belong to this creator
-      // or were created with creatorId: null during a serverless cold-start or direct 6-digit OTP verification.
-      // NEVER adopt connections or invites owned by another creatorId!
-      if (otpHint.length === 6) {
-        const effectiveTokenHint = tokenHint || `otp_${otpHint}`;
-        const wasRevoked = await isRoomRevoked(db, {
-          inviteToken: effectiveTokenHint,
-          channelId: buildChannelId(effectiveTokenHint)
-        });
-        if (!wasRevoked) {
-          const existingInvite = await db.collection('invites').findOne({
-            $or: [
-              ...(tokenHint ? [{ inviteToken: tokenHint }] : []),
-              { creatorId: null, verificationCode: otpHint }
-            ]
-          });
-          let belongsToCreator = false;
-          if (!existingInvite) {
-            await db.collection('invites').insertOne({
-              inviteToken: effectiveTokenHint,
-              tokenHash: hashValue(effectiveTokenHint),
-              verificationCode: otpHint,
-              codeHash: hashValue(otpHint),
-              creatorId: creator._id,
-              creatorDisplayName: creator.displayName,
-              recipientHint: url.searchParams.get('hint') || 'Meri Jaan',
-              status: 'pending',
-              createdAt: new Date().toISOString(),
-              expiresAt: new Date(Date.now() + 7 * 86400000).toISOString()
-            });
-            belongsToCreator = true;
-          } else if (existingInvite.status !== 'revoked') {
-            if (!existingInvite.creatorId && verifyOtpMatchesInvite(existingInvite, otpHint)) {
-              await db.collection('invites').updateOne(
-                { _id: existingInvite._id, creatorId: null },
-                {
-                  $set: {
-                    creatorId: creator._id,
-                    ...(tokenHint ? { inviteToken: tokenHint, tokenHash: hashValue(tokenHint) } : {})
-                  }
-                }
-              );
-              belongsToCreator = true;
-            } else if (
-              existingInvite.creatorId &&
-              String(existingInvite.creatorId) === String(creator._id) &&
-              verifyOtpMatchesInvite(existingInvite, otpHint)
-            ) {
-              belongsToCreator = true;
-            }
-          }
-
-          if (belongsToCreator) {
-            await db.collection('connections').updateMany(
-              {
-                creatorId: null,
-                verificationCode: otpHint,
-                status: 'active'
-              },
-              {
-                $set: {
-                  creatorId: creator._id,
-                  creatorDisplayName: creator.displayName,
-                  ...(tokenHint ? { inviteToken: tokenHint } : {})
-                }
-              }
-            );
-          }
-        }
-      }
-
       const list = await db
         .collection('connections')
         .find({ creatorId: creator._id, status: 'active' })
         .sort({ createdAt: -1 })
         .toArray();
 
-      // Secondary defense-in-depth filter: verify every returned connection strictly matches creator._id
-      const strictlyOwnedList = list.filter(
-        (c) => c.creatorId && c.creatorId.toString() === creator._id.toString()
-      );
+      // Secondary defense-in-depth filter: verify every returned connection strictly belongs to creator._id and is not revoked
+      const strictlyOwnedList = [];
+      for (const c of list) {
+        if (!c.creatorId || c.creatorId.toString() !== creator._id.toString()) continue;
+        const revoked = await isRoomRevoked(db, {
+          inviteToken: c.inviteToken || '',
+          tokenHash: c.tokenHash || (c.inviteToken ? hashValue(c.inviteToken) : ''),
+          connectionId: c._id.toString(),
+          channelId: c.channelId || ''
+        });
+        if (!revoked) {
+          strictlyOwnedList.push(c);
+        }
+      }
 
       return json(
         res,
@@ -3171,7 +3376,7 @@ export default async function handler(req, res) {
         ? { $or: [{ _id: new ObjectId(rawConnId) }, { _id: rawConnId }] }
         : { $or: [{ _id: rawConnId }, { id: rawConnId }, { channelId: rawConnId }] };
 
-      let connection = await db.collection('connections').findOne(idQuery);
+      const connection = await db.collection('connections').findOne(idQuery);
 
       // Strict Ownership Verification: NEVER allow Account B to read, adopt, or write Account A's or unowned connections!
       if (
@@ -3190,43 +3395,42 @@ export default async function handler(req, res) {
         );
       }
 
-      // Cold-start serverless rehydration ONLY if NOT revoked
       if (!connection) {
-        const tokenHint = String(url.searchParams.get('inviteToken') || '').trim();
-        const otpHint = String(url.searchParams.get('otp') || '')
-          .replace(/\D/g, '')
-          .slice(0, 6);
-        const peerHint = String(url.searchParams.get('peer') || 'Meri Jaan').trim();
-        const revokedHint = await isRoomRevoked(db, {
-          inviteToken: tokenHint,
+        const wasRevoked = await isRoomRevoked(db, {
           connectionId: rawConnId,
-          channelId: tokenHint ? buildChannelId(tokenHint, rawConnId) : ''
+          channelId: rawConnId
         });
-        if (!revokedHint && tokenHint && otpHint.length === 6) {
-          const nowIso = new Date().toISOString();
-          const newId = isHexObjectId ? new ObjectId(rawConnId) : rawConnId;
-          await db.collection('connections').insertOne({
-            _id: newId,
-            creatorId: creator._id,
-            creatorDisplayName: creator.displayName,
-            guestDisplayName: peerHint,
-            recipientHint: peerHint,
-            inviteToken: tokenHint,
-            verificationCode: otpHint,
-            channelId: buildChannelId(tokenHint, String(rawConnId)),
-            status: 'active',
-            createdAt: nowIso,
-            approvedAt: nowIso
-          });
-          connection = await db.collection('connections').findOne({ _id: newId });
+        if (wasRevoked) {
+          return json(
+            res,
+            410,
+            { revoked: true, error: 'Private connection has been revoked.' },
+            req
+          );
         }
+        return json(res, 404, { error: 'Private connection not found.' }, req);
       }
 
-      if (!connection || connection.status !== 'active') {
+      if (connection.status !== 'active') {
         return json(
           res,
           410,
-          { revoked: true, error: 'Private connection not found or has been revoked.' },
+          { revoked: true, error: 'Private connection has been closed or revoked.' },
+          req
+        );
+      }
+
+      const connRevoked = await isRoomRevoked(db, {
+        inviteToken: connection.inviteToken || '',
+        tokenHash: connection.tokenHash || (connection.inviteToken ? hashValue(connection.inviteToken) : ''),
+        connectionId: connection._id.toString(),
+        channelId: connection.channelId || ''
+      });
+      if (connRevoked) {
+        return json(
+          res,
+          410,
+          { revoked: true, error: 'Private connection has been revoked.' },
           req
         );
       }
@@ -3521,6 +3725,9 @@ export default async function handler(req, res) {
 
           await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
+            ownerCreatorId: ownerIdStr,
+            inviteToken: String(connection.inviteToken || ''),
             senderRole: 'creator',
             senderName,
             body: `🕯️ ${senderName} planned an upcoming date: "${title}" at ${location}! Tap below to add it directly to Google Calendar ♥`,
@@ -3578,6 +3785,9 @@ export default async function handler(req, res) {
 
           await db.collection('messages').insertOne({
             connectionId: connId,
+            channelId: roomChannelId,
+            ownerCreatorId: ownerIdStr,
+            inviteToken: String(connection.inviteToken || ''),
             senderRole: 'creator',
             senderName,
             body: caption ? `📸 ${caption}` : `📸 Shared a private photo`,
@@ -3592,11 +3802,18 @@ export default async function handler(req, res) {
 
     return json(res, 404, { error: `Endpoint /api/${action} not found.` }, req);
   } catch (error) {
+    const statusCode =
+      typeof error?.statusCode === 'number' && error.statusCode >= 400 && error.statusCode < 600
+        ? error.statusCode
+        : 500;
     console.error('API Error:', error);
     return json(
       res,
-      500,
-      { error: error.message || 'Internal server error' },
+      statusCode,
+      {
+        error: error.message || 'Internal server error',
+        ...(error?.code ? { code: error.code } : {})
+      },
       req
     );
   }

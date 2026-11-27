@@ -67,10 +67,18 @@ function matchesCondition(fieldVal, cond) {
         const left = fieldVal instanceof Date ? fieldVal.getTime() : fieldVal;
         const right = target instanceof Date ? target.getTime() : target;
         if (!(left > right)) return false;
+      } else if (op === '$gte') {
+        const left = fieldVal instanceof Date ? fieldVal.getTime() : fieldVal;
+        const right = target instanceof Date ? target.getTime() : target;
+        if (!(left >= right)) return false;
       } else if (op === '$lt') {
         const left = fieldVal instanceof Date ? fieldVal.getTime() : fieldVal;
         const right = target instanceof Date ? target.getTime() : target;
         if (!(left < right)) return false;
+      } else if (op === '$lte') {
+        const left = fieldVal instanceof Date ? fieldVal.getTime() : fieldVal;
+        const right = target instanceof Date ? target.getTime() : target;
+        if (!(left <= right)) return false;
       } else if (op === '$in') {
         if (!Array.isArray(target)) return false;
         if (Array.isArray(fieldVal)) {
@@ -364,9 +372,9 @@ class LocalDatabase {
 
 let singletonDb = null;
 let mongoClientPromise = null;
-let mongoUnavailable = false;
+let activeStorageMode = 'uninitialized';
 
-function isValidMongoUri(uri) {
+export function isValidMongoUri(uri) {
   if (!uri) return false;
   if (!/^mongodb(\+srv)?:\/\//i.test(uri)) return false;
   if (uri.includes('<') || uri.includes('>') || uri.includes('your-') || uri.includes('example')) {
@@ -375,28 +383,66 @@ function isValidMongoUri(uri) {
   return true;
 }
 
+export function requiresPersistentMongo() {
+  return (
+    process.env.VERCEL === '1' ||
+    process.env.VERCEL === 'true' ||
+    process.env.REQUIRE_MONGODB === 'true'
+  );
+}
+
+export function getActiveStorageMode() {
+  return activeStorageMode;
+}
+
+export function resetDatabaseCacheForTests() {
+  singletonDb = null;
+  mongoClientPromise = null;
+  activeStorageMode = 'uninitialized';
+}
+
 export async function getLocalDatabase() {
   const mongoUri = String(process.env.MONGODB_URI || '').trim();
-  if (!mongoUnavailable && isValidMongoUri(mongoUri)) {
+  const mustUseMongo = requiresPersistentMongo();
+
+  if (isValidMongoUri(mongoUri)) {
     try {
       if (!mongoClientPromise) {
         const client = new MongoClient(mongoUri, {
-          serverSelectionTimeoutMS: 3500,
-          connectTimeoutMS: 3500
+          serverSelectionTimeoutMS: 5000,
+          connectTimeoutMS: 5000
         });
         mongoClientPromise = client.connect();
       }
       const connectedClient = await mongoClientPromise;
       const dbName = String(process.env.MONGODB_DB || 'afterdark').trim() || 'afterdark';
+      activeStorageMode = 'mongodb';
       return connectedClient.db(dbName);
-    } catch {
-      mongoUnavailable = true;
+    } catch (err) {
+      // Never permanently latch mongoUnavailable: reset promise so next request retries Atlas.
       mongoClientPromise = null;
+      if (mustUseMongo) {
+        const dbErr = new Error(
+          `Persistent MongoDB database is unreachable: ${err?.message || 'connection failed'}`
+        );
+        dbErr.statusCode = 503;
+        dbErr.code = 'MONGODB_UNREACHABLE';
+        throw dbErr;
+      }
     }
+  } else if (mustUseMongo) {
+    const cfgErr = new Error(
+      'Server misconfiguration: MONGODB_URI must be configured in production so creator and guest always share persistent storage.'
+    );
+    cfgErr.statusCode = 503;
+    cfgErr.code = 'MONGODB_REQUIRED';
+    throw cfgErr;
   }
 
+  // Local development & automated test persistence (single-host file DB)
   if (!singletonDb) singletonDb = new LocalDatabase();
   singletonDb.load();
+  activeStorageMode = 'local-file';
   return singletonDb;
 }
 

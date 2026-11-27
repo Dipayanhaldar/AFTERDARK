@@ -86,8 +86,8 @@ async function resolveBridgeHostOrigin(apiFn = resilientApiRequest) {
   const currentOrigin = typeof window !== 'undefined' ? window.location.origin : '';
   return resolveAuthBridgeOrigin({
     currentOrigin,
-    apiOrigin: envObj.VITE_API_BASE_URL || envObj.VITE_PRIMARY_APP_URL || serverBridgeOrigin,
-    configuredBridgeOrigin: envObj.VITE_AUTH_BRIDGE_ORIGIN || serverBridgeOrigin,
+    apiOrigin: envObj.VITE_API_BASE_URL || serverBridgeOrigin,
+    configuredBridgeOrigin: serverBridgeOrigin,
     fallbackOrigin: getPublicOrigin()
   });
 }

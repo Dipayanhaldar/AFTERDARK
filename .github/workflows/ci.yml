@@ -22,7 +22,9 @@ jobs:
       - name: Install dependencies
         run: npm install --no-audit --no-fund
       - name: Check serverless API syntax
-        run: node --check 'api/[...route].js'
+        run: |
+          node --check 'api/[...route].js'
+          node --check api/local-db.js
       - name: Run unit and security test suite
         run: npm test
       - name: Build frontend

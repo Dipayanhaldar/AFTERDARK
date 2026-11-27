@@ -161,7 +161,6 @@ export function isInternalPreviewOrigin(origin = '') {
 }
 
 const STABLE_PUBLIC_ORIGIN = 'https://afterdark-social-universe.vercel.app';
-const STABLE_GUEST_ORIGIN = 'https://afterdark-guest-connector.onrender.com';
 
 export function isCapacitorNativeOrigin() {
   if (typeof window === 'undefined') return false;
@@ -184,11 +183,17 @@ export function isCapacitorNativeOrigin() {
 }
 
 export function getPublicOrigin() {
+  const envObj = (typeof import.meta !== 'undefined' && import.meta.env) || {};
+  const configuredOrigin = String(envObj.VITE_API_BASE_URL || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/api$/i, '');
+
   if (typeof window === 'undefined' || !window.location?.origin) {
-    return STABLE_PUBLIC_ORIGIN;
+    return configuredOrigin || STABLE_PUBLIC_ORIGIN;
   }
   if (isCapacitorNativeOrigin()) {
-    return STABLE_PUBLIC_ORIGIN;
+    return configuredOrigin || STABLE_PUBLIC_ORIGIN;
   }
   const rawOrigin = window.location.origin;
   // AI Studio development containers are private; rewrite to the public shared container origin
@@ -198,10 +203,7 @@ export function getPublicOrigin() {
   try {
     const host = new URL(rawOrigin).hostname;
     if (/afterdark-guest-connector\.onrender\.com$/i.test(host)) {
-      return STABLE_PUBLIC_ORIGIN;
-    }
-    if (/\.vercel\.app$/i.test(host)) {
-      return STABLE_PUBLIC_ORIGIN;
+      return configuredOrigin || STABLE_PUBLIC_ORIGIN;
     }
   } catch {
     // ignore URL parse error
@@ -272,7 +274,12 @@ export function buildPublicInviteLinks({
   if (cleanOtp.length === 6) {
     params.set('k', encodeOtpSignature(cleanOtp, inviteToken));
   }
-  if (hostPublicOrigin && /^https?:\/\//i.test(hostPublicOrigin)) {
+  // Only include ?api= when the guest portal is intentionally on a different origin
+  if (
+    targetOrigin !== hostPublicOrigin &&
+    hostPublicOrigin &&
+    /^https?:\/\//i.test(hostPublicOrigin)
+  ) {
     params.set('api', hostPublicOrigin);
   }
   const query = params.toString();
@@ -282,11 +289,10 @@ export function buildPublicInviteLinks({
     ? `${targetOrigin}/?${query}`
     : `${targetOrigin}/guest?${query}`;
   const sameOriginUrl = `${hostPublicOrigin}/guest?${query}`;
-  const guestAppUrl = `${STABLE_GUEST_ORIGIN}/?${query}`;
 
   return {
     primaryUrl,
-    guestAppUrl,
+    guestAppUrl: primaryUrl,
     rootDirectUrl: primaryUrl,
     sameOriginUrl
   };
@@ -958,7 +964,7 @@ function executeLocalFallback(path, options = {}, token = '', urlContext = {}) {
     const conn = state.connections.find(
       (c) => c.guestSessionToken === token && c.status === 'active'
     );
-    if (!conn) throw new Error('Guest session not active or revoked.');
+    if (!conn) throw new Error('Guest session expired or unavailable. Please re-enter the 6-digit OTP.');
     return {
       connection: {
         ...conn,
@@ -1463,21 +1469,16 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
     /(^|\.)afterdark-guest-connector\.onrender\.com$/i.test(window.location.hostname);
   const isCapacitorNative = isCapacitorNativeOrigin();
   const envObj = (typeof import.meta !== 'undefined' && import.meta.env) || {};
-  const rawConfiguredOrigin = String(
-    envObj.VITE_API_BASE_URL ||
-      envObj.VITE_MAIN_APP_URL ||
-      envObj.VITE_PRIMARY_APP_URL ||
-      envObj.VITE_AFTERDARK_PRIMARY_URL ||
-      ''
-  )
+  const rawConfiguredOrigin = String(envObj.VITE_API_BASE_URL || '')
     .trim()
     .replace(/\/+$/, '');
   const normalizedConfiguredApiOrigin = rawConfiguredOrigin
     ? rawConfiguredOrigin.replace(/\/api$/i, '')
     : '';
 
-  // Guest pages are separately hosted static assets. Route them to the
-  // canonical primary AFTERDARK API origin using available environment variables.
+  // Single-deployment web apps always talk to same-origin `/api` unless an
+  // explicit `VITE_API_BASE_URL` or cross-origin `?api=` target is configured
+  // (e.g. Capacitor Android APK or separate static guest host).
   if (normalizedConfiguredApiOrigin) {
     addCandidateBase(`${normalizedConfiguredApiOrigin}/api`);
   }
@@ -1539,16 +1540,21 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
         lastStatus = response.status;
         lastHttpError = new Error(data.error || 'Request failed');
         lastHttpError.status = response.status;
-        if (response.status === 410 || data?.revoked) {
+        lastHttpError.code = data?.code || '';
+        if (data?.expired === true) {
+          lastHttpError.expired = true;
+        }
+        if (data?.revoked === true || (response.status === 410 && data?.expired !== true && data?.revoked !== false)) {
           lastHttpError.revoked = true;
         }
         if (data?.requiresFlirtyChallenge) {
           lastHttpError.requiresFlirtyChallenge = true;
           triggerFlirtyBotChallenge(data.error || 'Quick Flirty Human Verification required ♥');
         }
-        const errMsg = String(data?.error || '');
-        const isMissingHostSession = errMsg.includes('No active host session');
-        if (base === '/api' && !isMissingHostSession && [400, 401, 403, 404, 409, 410, 429].includes(response.status)) {
+        if (
+          base === '/api' &&
+          [400, 401, 403, 404, 409, 410, 429, 500, 503].includes(response.status)
+        ) {
           break;
         }
       }
@@ -1557,20 +1563,15 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
     }
   }
 
-  // ALWAYS throw authoritative security, auth, and revocation errors (never mask them with stale localStorage!)
-  if (lastHttpError && [400, 401, 403, 409, 410, 429].includes(lastStatus)) {
-    throw lastHttpError;
-  }
-
-  // Never silently fake message delivery or auth mutations into local-only storage when server failed!
-  if (
-    method === 'POST' &&
-    (cleanPath.startsWith('auth/') ||
-      cleanPath === 'login' ||
-      cleanPath === 'register' ||
-      /(^|\/)connections\/[^/]+\/messages$/.test(cleanPath))
-  ) {
-    throw lastHttpError || new Error('Could not reach AFTERDARK server. Please check your connection and try again.');
+  // Only allow offline local helper fallback for non-authoritative local discovery endpoints.
+  // Stale localStorage must NEVER override authoritative server auth, invite, OTP, room, or chat state.
+  const isLocalHelperRoute =
+    cleanPath === 'ai/analyze-chat' || cleanPath === 'ai/discover-date-spots';
+  if (!isLocalHelperRoute) {
+    throw (
+      lastHttpError ||
+      new Error('Could not reach AFTERDARK server. Please check your connection and try again.')
+    );
   }
 
   const fallbackData = executeLocalFallback(path, requestOptions, token, urlContext);
@@ -1578,9 +1579,8 @@ export async function resilientApiRequest(path, options = {}, token = '', urlCon
 }
 
 /**
- * Core 6-Digit OTP Verification Engine linking `guest-site` (or `/guest`)
- * to the primary AFTERDARK instance using configured environment variables
- * (`VITE_API_BASE_URL`, `VITE_MAIN_APP_URL`, `VITE_PRIMARY_APP_URL`) and URL context.
+ * Core 6-Digit OTP Verification Engine linking `/guest` (or standalone `guest-site`)
+ * to the primary AFTERDARK API using same-origin `/api` or optional `VITE_API_BASE_URL`.
  */
 export async function verifyGuestSixDigitOtp({
   inviteToken = '',
