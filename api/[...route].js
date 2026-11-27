@@ -427,7 +427,8 @@ function issueSignedGuestToken({
   inviteToken,
   verificationCode,
   guestDeviceId,
-  guestDisplayName
+  guestDisplayName,
+  creatorDisplayName = 'Your Partner'
 }) {
   return signTokenPayload('ad_g2', {
     cid: String(connectionId),
@@ -436,6 +437,7 @@ function issueSignedGuestToken({
     otpHash: hashValue(String(verificationCode || '')),
     dev: String(guestDeviceId || ''),
     name: String(guestDisplayName || 'Meri Jaan').slice(0, 40),
+    creator: String(creatorDisplayName || 'Your Partner').slice(0, 40),
     jti: randomBytes(18).toString('base64url'),
     iat: Date.now()
   });
@@ -764,7 +766,19 @@ async function getGuestFromRequest(req, db) {
         : guestSession.connectionId;
     connection = await db.collection('connections').findOne({ _id: connectionId });
   } else if (verifiedGuest && verifiedGuest.cid) {
-    // Only lookup existing non-revoked connection — NEVER recreate a missing/closed room!
+    // Check if the invite was explicitly revoked before looking up / rehydrating
+    if (verifiedGuest.inv) {
+      const existingInvite = await db.collection('invites').findOne({
+        $or: [{ inviteToken: verifiedGuest.inv }, { tokenHash: hashValue(verifiedGuest.inv) }]
+      });
+      if (existingInvite && existingInvite.status === 'revoked') {
+        return {
+          revoked: true,
+          error: 'This private room has been revoked and permanently closed by your partner.'
+        };
+      }
+    }
+
     const cid = /^[a-fA-F0-9]{24}$/.test(String(verifiedGuest.cid))
       ? new ObjectId(String(verifiedGuest.cid))
       : verifiedGuest.cid;
@@ -774,6 +788,35 @@ async function getGuestFromRequest(req, db) {
         inviteToken: verifiedGuest.inv
       });
     }
+
+    // Serverless cold-start rehydration: if the guest holds a cryptographically signed ad_g2 token
+    // and NO revocation tombstone exists (checked above), rehydrate the active room cleanly
+    // instead of falsely claiming "QR Code & Link Revoked" across cold instances!
+    if (!connection) {
+      const nowIso = new Date().toISOString();
+      const channelId = buildChannelId(verifiedGuest.inv || verifiedGuest.otp, String(cid));
+      const rehydratedDoc = {
+        _id: cid,
+        creatorId: null,
+        creatorDisplayName: verifiedGuest.creator || 'Your Partner',
+        guestDisplayName: verifiedGuest.name || 'Meri Jaan',
+        guestDeviceId: verifiedGuest.dev || '',
+        recipientHint: verifiedGuest.name || 'Meri Jaan',
+        inviteToken: verifiedGuest.inv || '',
+        verificationCode: verifiedGuest.otp || '',
+        channelId,
+        status: 'active',
+        createdAt: nowIso,
+        approvedAt: nowIso
+      };
+      await db.collection('connections').updateOne(
+        { _id: cid },
+        { $setOnInsert: rehydratedDoc },
+        { upsert: true }
+      );
+      connection = await db.collection('connections').findOne({ _id: cid });
+    }
+
     if (connection && connection.status === 'active') {
       guestSession = {
         tokenHash,
@@ -782,14 +825,24 @@ async function getGuestFromRequest(req, db) {
         guestDeviceId: verifiedGuest.dev || connection.guestDeviceId || '',
         guestDisplayName: verifiedGuest.name || connection.guestDisplayName || 'Meri Jaan'
       };
+      await db.collection('guest_sessions').updateOne(
+        { tokenHash },
+        {
+          $setOnInsert: {
+            ...guestSession,
+            verificationCode: verifiedGuest.otp || connection.verificationCode || '',
+            channelId: connection.channelId || '',
+            createdAt: new Date().toISOString()
+          }
+        },
+        { upsert: true }
+      );
     }
   }
 
   if (!connection) {
-    return {
-      revoked: true,
-      error: 'This private room is no longer active or has been revoked.'
-    };
+    // Unsigned or unknown token — return null (401) rather than falsely claiming the room was revoked
+    return null;
   }
 
   if (connection.status !== 'active') {
@@ -936,6 +989,8 @@ async function formatMessageDocAsync(m, defaultRole = 'creator', verificationCod
     photoMeta: m.photoMeta || null,
     voiceMeta: m.voiceMeta || null,
     dateMeta: m.dateMeta || null,
+    memeMeta: m.memeMeta || null,
+    reactions: m.reactions && typeof m.reactions === 'object' ? m.reactions : {},
     seenAt: m.seenAt || null,
     createdAt: m.createdAt
   };
@@ -2520,7 +2575,7 @@ export default async function handler(req, res) {
           }
         );
 
-        const plainWelcome = `${guestDisplayName} joined your private E2EE room ♥`;
+        const plainWelcome = `${guestDisplayName} joined the chat ♥`;
         let encryptedWelcome = plainWelcome;
         try {
           encryptedWelcome = await encryptChatMessage(plainWelcome, {
@@ -2554,7 +2609,8 @@ export default async function handler(req, res) {
         inviteToken: effectiveInviteToken,
         verificationCode: suppliedOtp,
         guestDeviceId: connection.guestDeviceId || guestDeviceId || '',
-        guestDisplayName: connection.guestDisplayName || guestDisplayName
+        guestDisplayName: connection.guestDisplayName || guestDisplayName,
+        creatorDisplayName: connection.creatorDisplayName || hintCreatorName
       });
       await db.collection('guest_sessions').insertOne({
         tokenHash: hashValue(guestSessionToken),
@@ -2719,15 +2775,51 @@ export default async function handler(req, res) {
             req
           );
         }
+        if (req.method === 'POST' && parts[4] && parts[5] === 'react') {
+          const targetMsgId = parts[4].trim();
+          const emoji = String(body.emoji || '').trim().slice(0, 8);
+          if (!emoji) return json(res, 400, { error: 'Reaction emoji required.' }, req);
+          const msgObjId = /^[a-fA-F0-9]{24}$/.test(targetMsgId) ? new ObjectId(targetMsgId) : targetMsgId;
+          const existingMsg = await db.collection('messages').findOne({ _id: msgObjId, ...channelQuery });
+          if (!existingMsg) return json(res, 404, { error: 'Message not found.' }, req);
+          const reactions = { ...(existingMsg.reactions || {}) };
+          if (reactions.guest === emoji) {
+            delete reactions.guest;
+          } else {
+            reactions.guest = emoji;
+          }
+          await db.collection('messages').updateOne({ _id: existingMsg._id }, { $set: { reactions } });
+          publishChannelEvent(roomChannelId, { type: 'message', channelId: roomChannelId });
+          return json(res, 200, { ok: true, id: targetMsgId, reactions }, req);
+        }
         if (req.method === 'POST') {
           const voiceMeta = body.voiceMeta && body.voiceMeta.dataUrl ? body.voiceMeta : null;
           const photoMeta = body.photoMeta && body.photoMeta.dataUrl ? body.photoMeta : null;
+          const memeMeta =
+            body.memeMeta && typeof body.memeMeta === 'object' && body.memeMeta.topText !== undefined
+              ? {
+                  id: String(body.memeMeta.id || 'custom').slice(0, 40),
+                  title: String(body.memeMeta.title || 'Meme Drop').slice(0, 60),
+                  topText: String(body.memeMeta.topText || '').slice(0, 120),
+                  bottomText: String(body.memeMeta.bottomText || '').slice(0, 120),
+                  category: String(body.memeMeta.category || 'Vibe').slice(0, 24),
+                  sticker: String(body.memeMeta.sticker || '😂').slice(0, 10),
+                  palette: String(body.memeMeta.palette || 'rose').slice(0, 24),
+                  vibeTag: String(body.memeMeta.vibeTag || '').slice(0, 32)
+                }
+              : null;
           const rawText = String(body.body || body.text || '').trim();
           const fallbackText =
             rawText ||
-            (voiceMeta ? '🎤 Sent a voice note ♥' : photoMeta ? '📷 Sent a live camera snap ♥' : '');
-          if (!fallbackText && !voiceMeta && !photoMeta) {
-            return json(res, 400, { error: 'Write a message or attach a voice/camera note first.' }, req);
+            (memeMeta
+              ? `Sent a meme: ${memeMeta.title}`
+              : voiceMeta
+              ? '🎤 Sent a voice note ♥'
+              : photoMeta
+              ? '📷 Sent a live camera snap ♥'
+              : '');
+          if (!fallbackText && !voiceMeta && !photoMeta && !memeMeta) {
+            return json(res, 400, { error: 'Write a message, meme, or attach a voice/camera note first.' }, req);
           }
 
           // TRUE ZERO-KNOWLEDGE: Never decrypt client AD_E2EE_V2/V1 ciphertext on server!
@@ -2770,6 +2862,8 @@ export default async function handler(req, res) {
             serverEncryptedAtRest,
             voiceMeta,
             photoMeta,
+            memeMeta,
+            reactions: {},
             e2ee: isEncrypted,
             e2eeAlg,
             keyFingerprint: keyFp,
@@ -2786,6 +2880,8 @@ export default async function handler(req, res) {
             e2eeCiphertext,
             voiceMeta,
             photoMeta,
+            memeMeta,
+            reactions: {},
             e2ee: isEncrypted,
             e2eeAlg,
             keyFingerprint: keyFp,
@@ -3211,15 +3307,51 @@ export default async function handler(req, res) {
             req
           );
         }
+        if (req.method === 'POST' && parts[3] && parts[4] === 'react') {
+          const targetMsgId = parts[3].trim();
+          const emoji = String(body.emoji || '').trim().slice(0, 8);
+          if (!emoji) return json(res, 400, { error: 'Reaction emoji required.' }, req);
+          const msgObjId = /^[a-fA-F0-9]{24}$/.test(targetMsgId) ? new ObjectId(targetMsgId) : targetMsgId;
+          const existingMsg = await db.collection('messages').findOne({ _id: msgObjId, ...channelQuery });
+          if (!existingMsg) return json(res, 404, { error: 'Message not found.' }, req);
+          const reactions = { ...(existingMsg.reactions || {}) };
+          if (reactions.creator === emoji) {
+            delete reactions.creator;
+          } else {
+            reactions.creator = emoji;
+          }
+          await db.collection('messages').updateOne({ _id: existingMsg._id }, { $set: { reactions } });
+          publishChannelEvent(roomChannelId, { type: 'message', channelId: roomChannelId });
+          return json(res, 200, { ok: true, id: targetMsgId, reactions }, req);
+        }
         if (req.method === 'POST') {
           const voiceMeta = body.voiceMeta && body.voiceMeta.dataUrl ? body.voiceMeta : null;
           const photoMeta = body.photoMeta && body.photoMeta.dataUrl ? body.photoMeta : null;
+          const memeMeta =
+            body.memeMeta && typeof body.memeMeta === 'object' && body.memeMeta.topText !== undefined
+              ? {
+                  id: String(body.memeMeta.id || 'custom').slice(0, 40),
+                  title: String(body.memeMeta.title || 'Meme Drop').slice(0, 60),
+                  topText: String(body.memeMeta.topText || '').slice(0, 120),
+                  bottomText: String(body.memeMeta.bottomText || '').slice(0, 120),
+                  category: String(body.memeMeta.category || 'Vibe').slice(0, 24),
+                  sticker: String(body.memeMeta.sticker || '😂').slice(0, 10),
+                  palette: String(body.memeMeta.palette || 'rose').slice(0, 24),
+                  vibeTag: String(body.memeMeta.vibeTag || '').slice(0, 32)
+                }
+              : null;
           const rawText = String(body.body || body.text || '').trim();
           const fallbackText =
             rawText ||
-            (voiceMeta ? '🎤 Sent a voice note ♥' : photoMeta ? '📷 Sent a live camera snap ♥' : '');
-          if (!fallbackText && !voiceMeta && !photoMeta) {
-            return json(res, 400, { error: 'Write a message or attach a voice/camera note first.' }, req);
+            (memeMeta
+              ? `Sent a meme: ${memeMeta.title}`
+              : voiceMeta
+              ? '🎤 Sent a voice note ♥'
+              : photoMeta
+              ? '📷 Sent a live camera snap ♥'
+              : '');
+          if (!fallbackText && !voiceMeta && !photoMeta && !memeMeta) {
+            return json(res, 400, { error: 'Write a message, meme, or attach a voice/camera note first.' }, req);
           }
 
           // TRUE ZERO-KNOWLEDGE: Never decrypt client AD_E2EE_V2/V1 ciphertext on server!
@@ -3262,6 +3394,8 @@ export default async function handler(req, res) {
             serverEncryptedAtRest,
             voiceMeta,
             photoMeta,
+            memeMeta,
+            reactions: {},
             e2ee: isEncrypted,
             e2eeAlg,
             keyFingerprint: keyFp,
@@ -3278,6 +3412,8 @@ export default async function handler(req, res) {
             e2eeCiphertext,
             voiceMeta,
             photoMeta,
+            memeMeta,
+            reactions: {},
             e2ee: isEncrypted,
             e2eeAlg,
             keyFingerprint: keyFp,

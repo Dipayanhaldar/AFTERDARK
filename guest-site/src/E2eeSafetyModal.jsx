@@ -6,9 +6,9 @@ import {
 } from './couple-sync';
 
 /**
- * Compact, zero-knowledge E2EE verification & Safety Number modal.
- * Displays ECDH P-256 + HKDF-SHA256 + AES-256-GCM handshake state,
- * 30-digit verifiable Safety Number, and optional extra passphrase.
+ * Human-friendly Private Room Lock modal.
+ * Keeps real device-level encryption and optional shared secret word active under the hood
+ * without exposing intimidating cryptographic protocol acronyms to users.
  */
 export function E2eeSafetyModal({
   open,
@@ -46,7 +46,7 @@ export function E2eeSafetyModal({
   if (!open) return null;
 
   const ctx = resolveActiveE2eeKeyContext(inviteToken, connectionId);
-  const ecdhActive = Boolean(ctx.creatorPublicKeyJwk && ctx.guestPublicKeyJwk);
+  const bothPaired = Boolean(ctx.creatorPublicKeyJwk && ctx.guestPublicKeyJwk);
 
   async function handleSavePassphrase(e) {
     e.preventDefault();
@@ -74,8 +74,8 @@ export function E2eeSafetyModal({
     setSafety(updated);
     setSavedNotice(
       cleaned
-        ? 'Extra E2EE passphrase enabled. Share it verbally with your partner to match.'
-        : 'Extra passphrase cleared — using ECDH P-256 + 6-digit OTP key.'
+        ? 'Extra secret word saved. Tell your partner the same word so your chats stay unlocked.'
+        : 'Extra secret word removed — back to your regular room lock.'
     );
     if (typeof onPassphraseUpdated === 'function') {
       onPassphraseUpdated(cleaned);
@@ -87,61 +87,47 @@ export function E2eeSafetyModal({
       className="ad-safety-backdrop"
       role="dialog"
       aria-modal="true"
-      aria-label="End-to-End Encryption Verification"
+      aria-label="Private Room Lock"
       onClick={onClose}
     >
       <div className="ad-safety-modal" onClick={(e) => e.stopPropagation()}>
         <div className="ad-safety-head">
           <div>
-            <span className="ad-tag" style={{ marginBottom: 4 }}>
-              ZERO-KNOWLEDGE ENCRYPTION
-            </span>
-            <h3>Verify Security with {partnerName}</h3>
+            <span className="ad-eyebrow">PRIVATE ROOM LOCK</span>
+            <h3>Just You &amp; {partnerName}</h3>
           </div>
-          <button type="button" className="ad-btn-close" onClick={onClose}>
+          <button type="button" className="ad-btn-close" onClick={onClose} aria-label="Close">
             ✕
           </button>
         </div>
 
-        <p className="ad-muted" style={{ marginBottom: 14, fontSize: '0.86rem' }}>
-          Messages are encrypted on your device before leaving the browser. The server only relays
-          opaque ciphertext and cannot read your chat.
+        <p className="ad-muted" style={{ marginBottom: 16, fontSize: '0.9rem' }}>
+          Your chats stay private between your two devices and can&apos;t be read by anyone else.
         </p>
 
-        <div className="ad-safety-meta-grid">
-          <div className="ad-safety-meta-box">
-            <small>Protocol</small>
-            <strong>{ecdhActive ? 'ECDH P-256 + AES-256-GCM' : 'HKDF-SHA256 + AES-256-GCM'}</strong>
-          </div>
-          <div className="ad-safety-meta-box">
-            <small>Key Fingerprint</small>
-            <strong className="ad-mono">{safety?.fingerprint || ctx.keyFingerprint || '—'}</strong>
-          </div>
-        </div>
-
         <div className="ad-safety-number-card">
-          <small>30-DIGIT SAFETY NUMBER (COMPARE WITH PARTNER)</small>
-          <div className="ad-safety-digits">{safety?.safetyNumber || 'Computing...'}</div>
-          <p className="ad-muted" style={{ fontSize: '0.78rem', margin: '6px 0 0' }}>
-            {ecdhActive
-              ? 'Both devices exchanged ephemeral ECDH P-256 public keys. If these numbers match, your room is end-to-end verified.'
-              : 'Waiting for partner’s ECDH public key — messages remain encrypted with your shared 6-digit room secret.'}
+          <small>ROOM MATCH CODE</small>
+          <div className="ad-safety-digits">{safety?.safetyNumber || 'Loading...'}</div>
+          <p className="ad-muted" style={{ fontSize: '0.8rem', margin: '8px 0 0' }}>
+            {bothPaired
+              ? 'Both phones are paired. If this number matches on your partner’s screen, you are completely private.'
+              : 'Private lock is active with your shared 6-digit invite code.'}
           </p>
         </div>
 
         <form className="ad-safety-pass-form" onSubmit={handleSavePassphrase}>
           <label>
-            <span>Optional Extra E2EE Passphrase (Never sent to server)</span>
+            <span>Optional Secret Couple Word</span>
             <div className="ad-safety-pass-row">
               <input
                 type="password"
-                placeholder="Optional shared secret word..."
+                placeholder="e.g. midnight-chai (optional)"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
                 maxLength={64}
               />
               <button type="submit" className="ad-btn ad-btn-secondary">
-                Save Key
+                Save
               </button>
             </div>
           </label>

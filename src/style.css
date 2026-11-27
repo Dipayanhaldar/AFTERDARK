@@ -1,23 +1,21 @@
-@import url('https://fonts.googleapis.com/css2?family=DM+Sans:ital,wght@0,400;0,500;0,600;0,700;1,400&family=Space+Grotesk:wght@500;600;700&display=swap');
-
 :root {
   color-scheme: dark;
-  --ad-bg: #0c0612;
-  --ad-bg-soft: #170b22;
-  --ad-card: rgba(27, 14, 40, 0.88);
-  --ad-card-strong: rgba(34, 17, 50, 0.95);
-  --ad-border: rgba(255, 118, 184, 0.25);
-  --ad-border-strong: rgba(255, 179, 107, 0.45);
-  --ad-text: #fdf4fa;
-  --ad-muted: #cbb2ca;
-  --ad-accent: #ff4f9a;
-  --ad-accent-gold: #ffb36b;
+  --ad-bg: #0e0b14;
+  --ad-bg-soft: #14101d;
+  --ad-card: rgba(23, 19, 32, 0.92);
+  --ad-card-strong: rgba(29, 24, 41, 0.96);
+  --ad-border: rgba(255, 255, 255, 0.09);
+  --ad-border-strong: rgba(255, 77, 121, 0.38);
+  --ad-text: #faf7f5;
+  --ad-muted: #a89db7;
+  --ad-accent: #ff4d79;
+  --ad-accent-gold: #ff8a65;
   --ad-mint: #45e0a8;
   --ad-safe-top: env(safe-area-inset-top, 0px);
   --ad-safe-bottom: env(safe-area-inset-bottom, 0px);
   --ad-safe-left: env(safe-area-inset-left, 0px);
   --ad-safe-right: env(safe-area-inset-right, 0px);
-  font-family: 'DM Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
 }
 
 * {
@@ -34,9 +32,8 @@ body,
   width: 100%;
   overflow-x: hidden;
   background:
-    radial-gradient(circle at 12% 8%, rgba(255, 79, 154, 0.24), transparent 36%),
-    radial-gradient(circle at 88% 12%, rgba(255, 179, 107, 0.16), transparent 38%),
-    radial-gradient(circle at 50% 90%, rgba(154, 99, 255, 0.14), transparent 44%),
+    radial-gradient(circle at 14% 6%, rgba(255, 77, 121, 0.14), transparent 34%),
+    radial-gradient(circle at 86% 10%, rgba(255, 138, 101, 0.1), transparent 34%),
     linear-gradient(180deg, var(--ad-bg) 0%, var(--ad-bg-soft) 100%);
   color: var(--ad-text);
   line-height: 1.55;
@@ -2626,9 +2623,741 @@ a {
 }
 
 .ad-hero-spec-row span {
-  font-size: 0.82rem;
-  line-height: 1.5;
+  font-size: 0.84rem;
+  line-height: 1.55;
   color: var(--ad-muted);
 }
+
+/* =========================================================================
+   GEN-Z DATING APP EDITORIAL THEME OVERRIDES + FORMAT / MEME / REACTION UI
+   ========================================================================= */
+
+.ad-brand-title,
+h1,
+h2,
+h3,
+.guest-hero-title {
+  font-family: 'Bricolage Grotesque', 'Plus Jakarta Sans', sans-serif;
+  letter-spacing: -0.02em;
+}
+
+.ad-brand-title {
+  letter-spacing: 0.06em;
+  font-weight: 800;
+}
+
+.ad-ambient {
+  opacity: 0.11;
+}
+
+.ad-header {
+  border-radius: 20px;
+  background: rgba(20, 16, 29, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  padding: 12px 18px;
+}
+
+.ad-hero-copy,
+.ad-hero-card,
+.ad-card {
+  background: var(--ad-card);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+  border-radius: 24px;
+  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.28);
+}
+
+.ad-eyebrow {
+  display: inline-block;
+  font-size: 0.72rem;
+  font-weight: 700;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--ad-accent-gold);
+  margin-bottom: 12px;
+}
+
+.ad-hero-copy h1,
+.guest-hero-title {
+  font-size: clamp(2.15rem, 4.2vw, 3.25rem);
+  line-height: 1.08;
+  font-weight: 800;
+  margin: 0 0 14px;
+  color: #faf7f5;
+}
+
+.ad-hero-copy h1 span,
+.guest-hero-title span {
+  background: linear-gradient(120deg, #ff4d79 0%, #ff8a65 100%);
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+}
+
+.ad-lead {
+  font-size: 1rem;
+  line-height: 1.6;
+  color: var(--ad-muted);
+  max-width: 52ch;
+}
+
+.ad-btn-primary {
+  background: linear-gradient(135deg, #ff4d79 0%, #ff7a5c 100%);
+  color: #160912;
+  font-weight: 700;
+  border: none;
+  border-radius: 14px;
+  min-height: 44px;
+  box-shadow: 0 8px 20px rgba(255, 77, 121, 0.24);
+}
+
+.ad-btn-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  box-shadow: 0 12px 26px rgba(255, 77, 121, 0.34);
+}
+
+.ad-btn-secondary {
+  border-radius: 14px;
+  min-height: 44px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  color: #faf7f5;
+}
+
+.ad-btn-secondary:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.2);
+}
+
+.ad-chat-header-clean {
+  padding-bottom: 14px;
+  margin-bottom: 12px;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.ad-chat-title-group h2 {
+  font-size: 1.35rem;
+  font-weight: 700;
+  margin: 0;
+  color: #faf7f5;
+}
+
+.ad-chat-live-meta {
+  font-size: 0.78rem;
+  color: var(--ad-muted);
+  font-weight: 500;
+}
+
+.ad-tool-btn {
+  min-height: 36px;
+  padding: 6px 13px;
+  border-radius: 12px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #e9e1f2;
+  font-size: 0.8rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.16s ease, border-color 0.16s ease, color 0.16s ease;
+}
+
+.ad-tool-btn:hover {
+  background: rgba(255, 255, 255, 0.09);
+  border-color: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.ad-tool-btn.active {
+  background: rgba(255, 77, 121, 0.18);
+  border-color: rgba(255, 77, 121, 0.48);
+  color: #ffd1df;
+}
+
+.ad-tool-btn.danger {
+  border-color: rgba(255, 92, 124, 0.32);
+  color: #ff9eb5;
+}
+
+.ad-tool-btn.danger:hover {
+  background: rgba(255, 77, 121, 0.18);
+  border-color: rgba(255, 77, 121, 0.6);
+  color: #fff;
+}
+
+/* Chat Bubbles — Tactile Gen-Z Dating App Feel */
+.ad-messages {
+  background: rgba(11, 9, 17, 0.55);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+  border-radius: 20px;
+  padding: 18px 16px;
+}
+
+.ad-bubble {
+  border-radius: 20px;
+  padding: 12px 15px;
+  max-width: 78%;
+  line-height: 1.5;
+}
+
+.ad-bubble.mine {
+  background: linear-gradient(135deg, rgba(255, 77, 121, 0.24) 0%, rgba(255, 138, 101, 0.18) 100%);
+  border: 1px solid rgba(255, 77, 121, 0.34);
+  border-bottom-right-radius: 6px;
+}
+
+.ad-bubble.theirs {
+  background: rgba(255, 255, 255, 0.055);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  border-bottom-left-radius: 6px;
+}
+
+.ad-msg-text {
+  margin: 0;
+  font-size: 0.94rem;
+  color: #faf7f5;
+  word-break: break-word;
+}
+
+/* Rich Formatting & Secret Whisper Chip */
+.ad-fmt-bold {
+  font-weight: 800;
+  color: #ffffff;
+}
+
+.ad-fmt-italic {
+  font-style: italic;
+  color: #ffe0ec;
+}
+
+.ad-fmt-strike {
+  text-decoration: line-through;
+  opacity: 0.72;
+}
+
+.ad-whisper-chip {
+  display: inline-block;
+  border: 1px solid rgba(255, 138, 101, 0.36);
+  background: rgba(255, 77, 121, 0.16);
+  color: transparent;
+  text-shadow: 0 0 9px rgba(255, 224, 236, 0.85);
+  border-radius: 8px;
+  padding: 1px 8px;
+  margin: 0 2px;
+  font-size: inherit;
+  cursor: pointer;
+  transition: color 0.2s ease, text-shadow 0.2s ease, background 0.2s ease;
+  user-select: none;
+}
+
+.ad-whisper-chip.revealed {
+  color: #ffe3ed;
+  text-shadow: none;
+  background: rgba(255, 77, 121, 0.24);
+}
+
+/* Inline Composer Dock + Formatting Bar */
+.ad-composer-dock {
+  margin-top: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ad-format-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 14px;
+  background: rgba(255, 255, 255, 0.035);
+  border: 1px solid rgba(255, 255, 255, 0.07);
+}
+
+.ad-format-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.ad-fmt-btn {
+  min-width: 34px;
+  min-height: 32px;
+  padding: 4px 10px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: #efe7f7;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.ad-fmt-btn:hover {
+  background: rgba(255, 77, 121, 0.18);
+  border-color: rgba(255, 77, 121, 0.45);
+  color: #ffffff;
+}
+
+.ad-fmt-whisper-btn {
+  color: #ffb899;
+  border-color: rgba(255, 138, 101, 0.28);
+}
+
+.ad-fmt-feature-btn {
+  min-height: 32px;
+  padding: 4px 12px;
+  border-radius: 9px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(255, 255, 255, 0.05);
+  color: #faf7f5;
+  font-size: 0.78rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.ad-fmt-feature-btn:hover,
+.ad-fmt-feature-btn.active {
+  background: rgba(255, 77, 121, 0.2);
+  border-color: rgba(255, 77, 121, 0.52);
+  color: #ffffff;
+}
+
+.ad-chat-input {
+  margin-top: 0;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ad-chat-input input {
+  flex: 1;
+  min-height: 46px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.11);
+  background: rgba(11, 9, 17, 0.72);
+  padding: 10px 14px;
+  color: #faf7f5;
+  font-size: 0.92rem;
+}
+
+.ad-chat-input input:focus {
+  outline: none;
+  border-color: rgba(255, 77, 121, 0.55);
+}
+
+.ad-send-btn {
+  padding: 0 20px;
+  min-height: 46px;
+  flex-shrink: 0;
+}
+
+/* Meme Studio Drawer & Interactive Meme Cards */
+.ad-meme-drawer {
+  padding: 16px;
+  border-radius: 18px;
+  background: rgba(18, 14, 27, 0.96);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  margin-bottom: 12px;
+}
+
+.ad-drawer-sub {
+  display: block;
+  font-size: 0.76rem;
+  color: var(--ad-muted);
+  margin-top: 2px;
+}
+
+.ad-drawer-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ad-meme-cats {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 10px 0 12px;
+}
+
+.ad-cat-tab {
+  min-height: 34px;
+  padding: 5px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--ad-muted);
+  font-size: 0.78rem;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.ad-cat-tab.active {
+  background: linear-gradient(135deg, #ff4d79, #ff8a65);
+  color: #160912;
+  border-color: transparent;
+  font-weight: 700;
+}
+
+.ad-meme-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 10px;
+  max-height: 290px;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+
+.ad-meme-tile {
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ad-meme-tile-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 0.72rem;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+}
+
+.ad-meme-tile-top {
+  margin: 0;
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-size: 0.8rem;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #ffffff;
+}
+
+.ad-meme-tile-bottom {
+  margin: 0;
+  font-size: 0.76rem;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.88);
+}
+
+.ad-meme-tile-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.ad-meme-drop-btn,
+.ad-meme-remix-btn {
+  flex: 1;
+  min-height: 32px;
+  border-radius: 9px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.ad-meme-drop-btn {
+  background: #faf7f5;
+  color: #150b18;
+  border: none;
+}
+
+.ad-meme-remix-btn {
+  background: rgba(0, 0, 0, 0.28);
+  color: #ffffff;
+  border: 1px solid rgba(255, 255, 255, 0.25);
+}
+
+.ad-meme-editor {
+  display: grid;
+  grid-template-columns: minmax(210px, 260px) 1fr;
+  gap: 14px;
+  align-items: start;
+}
+
+.ad-meme-editor-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ad-meme-editor-fields label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 0.78rem;
+  color: var(--ad-muted);
+}
+
+.ad-meme-editor-fields input {
+  min-height: 40px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(11, 9, 17, 0.72);
+  padding: 8px 12px;
+  color: #fff;
+  font-size: 0.84rem;
+}
+
+.ad-meme-palette-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.ad-palette-swatch {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.2);
+  cursor: pointer;
+}
+
+.ad-palette-swatch.active {
+  border-color: #ffffff;
+  transform: scale(1.1);
+}
+
+.ad-meme-send-btn {
+  margin-left: auto;
+  min-height: 38px;
+  padding: 6px 16px;
+}
+
+/* Rendered Meme Card Inside Chat Stream */
+.ad-meme-card {
+  width: min(290px, 100%);
+  border-radius: 16px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  padding: 14px 15px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 10px 26px rgba(0, 0, 0, 0.25);
+}
+
+.ad-meme-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+}
+
+.ad-meme-vibe-tag {
+  font-size: 0.68rem;
+  font-weight: 800;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+}
+
+.ad-meme-sticker {
+  font-size: 1.25rem;
+}
+
+.ad-meme-caption-top {
+  margin: 0;
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-size: 0.96rem;
+  font-weight: 800;
+  line-height: 1.25;
+  color: #ffffff;
+}
+
+.ad-meme-divider {
+  height: 1px;
+  width: 100%;
+  opacity: 0.45;
+}
+
+.ad-meme-caption-bottom {
+  margin: 0;
+  font-family: 'Bricolage Grotesque', sans-serif;
+  font-size: 0.92rem;
+  font-weight: 700;
+  line-height: 1.3;
+  color: rgba(255, 255, 255, 0.94);
+}
+
+/* Message Footer: Reactions + Clean Seen Status */
+.ad-msg-footer-row {
+  margin-top: 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ad-seen-label {
+  font-size: 0.69rem;
+  font-weight: 600;
+  margin-left: auto;
+}
+
+.ad-react-row {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ad-react-pills {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.ad-react-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.1);
+  font-size: 0.78rem;
+}
+
+.ad-react-trigger {
+  width: 24px;
+  height: 24px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.05);
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 0.82rem;
+  line-height: 1;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ad-react-trigger:hover {
+  background: rgba(255, 77, 121, 0.24);
+  color: #ffffff;
+}
+
+.ad-react-picker {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px 6px;
+  border-radius: 999px;
+  background: #1d1729;
+  border: 1px solid rgba(255, 255, 255, 0.16);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.36);
+}
+
+.ad-react-option {
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  border: none;
+  background: transparent;
+  font-size: 0.92rem;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.ad-react-option:hover,
+.ad-react-option.active {
+  background: rgba(255, 77, 121, 0.28);
+}
+
+/* Mobile Responsive Polish (390px) */
+.ad-hero-copy .guest-hero-title {
+  font-family: 'Bricolage Grotesque', 'Plus Jakarta Sans', sans-serif !important;
+  font-weight: 800;
+  letter-spacing: -0.025em;
+}
+
+.ad-bubble {
+  width: fit-content;
+}
+
+@media (max-width: 720px) {
+  .ad-shell {
+    padding-left: 12px;
+    padding-right: 12px;
+    padding-top: max(12px, calc(var(--ad-safe-top) + 10px));
+  }
+
+  .ad-header {
+    padding: 10px 14px;
+    gap: 8px 10px;
+    flex-wrap: wrap;
+  }
+
+  .ad-brand {
+    min-width: 0;
+  }
+
+  .ad-brand-mark {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    flex-shrink: 0;
+  }
+
+  .ad-brand-title {
+    font-size: 15px;
+  }
+
+  .ad-nav {
+    gap: 6px;
+    flex-wrap: wrap;
+    max-width: 100%;
+  }
+
+  .guest-topbar-actions .ad-user-chip {
+    display: none;
+  }
+
+  .ad-nav button {
+    padding: 7px 11px;
+    font-size: 12px;
+    white-space: nowrap;
+  }
+
+  .ad-meme-editor {
+    grid-template-columns: 1fr;
+  }
+
+  .ad-bubble {
+    max-width: 90%;
+  }
+
+  .ad-chat-header-clean {
+    flex-direction: row;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+
+  .ad-chat-compact-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+  .ad-tool-btn {
+    min-height: 36px;
+    padding: 5px 11px;
+    font-size: 0.78rem;
+  }
+}
+
 
 

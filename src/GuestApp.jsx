@@ -46,6 +46,7 @@ import {
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
 import { E2eeSafetyModal } from './E2eeSafetyModal';
+import { ChatFormatToolbar, MemeStudioDrawer } from './chat-format-memes';
 import './style.css';
 
 purgeStaleServiceWorkers();
@@ -153,7 +154,8 @@ function mergeMessagesStable(prev, incoming) {
       if (
         a.id !== b.id ||
         (a.body || a.text) !== (b.body || b.text) ||
-        (a.seenAt || null) !== (b.seenAt || null)
+        (a.seenAt || null) !== (b.seenAt || null) ||
+        JSON.stringify(a.reactions || {}) !== JSON.stringify(b.reactions || {})
       ) {
         identical = false;
         break;
@@ -287,6 +289,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
   }, []);
 
   const chatEndRef = useRef(null);
+  const chatInputRef = useRef(null);
 
   function clearFeedback() {
     setBanner('');
@@ -360,15 +363,18 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       setStage('chat');
       return true;
     } catch (err) {
-      if (
-        err?.revoked ||
+      const msgLower = String(err?.message || '').toLowerCase();
+      const isExplicitlyRevoked =
+        err?.revoked === true ||
         err?.status === 410 ||
-        err?.status === 401 ||
-        String(err?.message || '').toLowerCase().includes('revoked')
-      ) {
+        msgLower.includes('revoked') ||
+        msgLower.includes('permanently closed');
+      if (isExplicitlyRevoked) {
         handleRoomRevoked(
           err?.message || 'Your partner revoked access and closed this private room.'
         );
+      } else if (err?.status === 401) {
+        setError('Session expired — please re-enter the 6-digit code to reconnect.');
       }
       return false;
     }
@@ -451,7 +457,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
   }, [inviteToken]);
 
   useEffect(() => {
-    if (stage !== 'chat' || !connection?.id) return undefined;
+    if (stage !== 'chat' || !connection?.id || !guestToken) return undefined;
 
     let pollInFlight = false;
     const refresh = async () => {
@@ -523,11 +529,12 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
           }
         }
       } catch (err) {
+        const msgLower = String(err?.message || '').toLowerCase();
         if (
-          err?.revoked ||
+          err?.revoked === true ||
           err?.status === 410 ||
-          err?.status === 401 ||
-          String(err?.message || '').toLowerCase().includes('revoked')
+          msgLower.includes('revoked') ||
+          msgLower.includes('permanently closed')
         ) {
           handleRoomRevoked('Your partner revoked access and closed this private room.');
         }
@@ -774,10 +781,16 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
         chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       }, 80);
     } catch (err) {
-      if (err?.revoked || err?.status === 410 || err?.status === 401) {
+      const msgLower = String(err?.message || '').toLowerCase();
+      if (
+        err?.revoked === true ||
+        err?.status === 410 ||
+        msgLower.includes('revoked') ||
+        msgLower.includes('permanently closed')
+      ) {
         handleRoomRevoked(err.message || 'Your partner revoked access and closed this private room.');
       } else {
-        setError(err.message);
+        setError(err.message || 'Could not send message. Please try again.');
       }
     }
   }
@@ -802,6 +815,61 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
       }, 80);
     } catch (err) {
       setError(err.message);
+    }
+  }
+
+  async function handleSendMeme(memeMeta) {
+    if (!connection || !memeMeta) return;
+    clearFeedback();
+    try {
+      playOutgoingMessageSound(soundEnabled, 'guest');
+      await api(
+        `/guest/connections/${connection.id}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            body: `Sent a meme: ${memeMeta.title}`,
+            text: `Sent a meme: ${memeMeta.title}`,
+            memeMeta
+          })
+        },
+        guestToken
+      );
+      setActiveDrawer('none');
+      await loadGuestSession(guestToken, connection);
+      setTimeout(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, 80);
+    } catch (err) {
+      setError(err.message);
+    }
+  }
+
+  async function handleReactMessage(messageId, emoji) {
+    if (!connection || !messageId || !emoji) return;
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== messageId) return m;
+        const nextReactions = { ...(m.reactions || {}) };
+        if (nextReactions.guest === emoji) {
+          delete nextReactions.guest;
+        } else {
+          nextReactions.guest = emoji;
+        }
+        return { ...m, reactions: nextReactions };
+      })
+    );
+    try {
+      await api(
+        `/guest/connections/${connection.id}/messages/${messageId}/react`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ emoji })
+        },
+        guestToken
+      );
+    } catch {
+      // optimistic UI already updated; next poll syncs
     }
   }
 
@@ -1172,23 +1240,38 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
           /* CASE 2: Clean 2-Column Hero + 6-Digit OTP Gate */
           <section className="ad-hero guest-apk-hero">
             <div className="ad-hero-copy">
-              <span className="ad-tag">
-                PRIVATE 1-ON-1 INVITE · END-TO-END ENCRYPTED
+              <span className="ad-eyebrow">
+                PRIVATE INVITE FOR TWO
               </span>
               <h1 className="guest-hero-title">
                 Join {invitePreview?.creatorDisplayName || 'Your Partner'} <br />
-                <span>in a Private Encrypted Room.</span>
+                <span>in Your Private Space.</span>
               </h1>
               <p className="ad-lead guest-hero-lead">
-                Enter your nickname and the 6-digit passcode shared by{' '}
-                {invitePreview?.creatorDisplayName || 'your partner'}. No account required — your
-                room is secured with ECDH P-256 + AES-256-GCM.
+                Enter your nickname and the 6-digit code shared by{' '}
+                {invitePreview?.creatorDisplayName || 'your partner'}. No account needed — jump
+                straight into memes, whispers, and late-night chats.
               </p>
+
+              <div className="ad-hero-specs" aria-label="Inside your private room">
+                <div className="ad-hero-spec-row">
+                  <strong>Format &amp; Secret Whispers</strong>
+                  <span>Style messages in bold, italic, or blurred tap-to-reveal secrets.</span>
+                </div>
+                <div className="ad-hero-spec-row">
+                  <strong>Gen-Z &amp; Desi Meme Drops</strong>
+                  <span>Send ready-made dating memes or remix captions live in chat.</span>
+                </div>
+                <div className="ad-hero-spec-row">
+                  <strong>Curated Date &amp; Brand Links</strong>
+                  <span>Tap mentioned cravings or cafes to explore gifts and plan dates together.</span>
+                </div>
+              </div>
             </div>
 
             <div className="ad-card guest-otp-card">
-              <span className="ad-tag">
-                {inviteToken ? 'PRIVATE INVITE READY' : 'ENTER 6-DIGIT PASSCODE'}
+              <span className="ad-eyebrow">
+                {inviteToken ? 'INVITE READY' : 'ENTER 6-DIGIT CODE'}
               </span>
 
               <h2>Enter 6-Digit Passcode</h2>
@@ -1362,26 +1445,39 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 <div className="ad-chat-title-group">
                   <h2>{connection.creatorDisplayName}</h2>
                   <span className="ad-chat-live-meta">
-                    ● Live 1-on-1 · End-to-End Encrypted
+                    Private chat · Just you two
                   </span>
                 </div>
 
                 <div className="ad-chat-compact-actions">
                   <button
                     type="button"
-                    className="ad-tool-btn ad-e2ee-shield-btn"
-                    onClick={() => setShowSafetyModal(true)}
-                    title="Verify ECDH P-256 End-to-End Encryption Safety Number"
+                    className={`ad-tool-btn ${activeDrawer === 'memes' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveDrawer((prev) => (prev === 'memes' ? 'none' : 'memes'));
+                      setShowExtrasMenu(false);
+                    }}
                   >
-                    🔒 E2EE
+                    Memes
                   </button>
                   <button
                     type="button"
-                    className={`ad-tool-btn ${showExtrasMenu || activeDrawer !== 'none' ? 'active' : ''}`}
+                    className={`ad-tool-btn ${activeDrawer === 'store' ? 'active' : ''}`}
+                    onClick={() => {
+                      setActiveBrandId('flipkart_minutes');
+                      setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                      setShowExtrasMenu(false);
+                    }}
+                  >
+                    Brands
+                  </button>
+                  <button
+                    type="button"
+                    className={`ad-tool-btn ${showExtrasMenu ? 'active' : ''}`}
                     onClick={() => setShowExtrasMenu((prev) => !prev)}
                     aria-expanded={showExtrasMenu}
                   >
-                    Extras {showExtrasMenu ? '▴' : '▾'}
+                    More {showExtrasMenu ? '▴' : '▾'}
                   </button>
                 </div>
               </div>
@@ -1396,7 +1492,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       setShowExtrasMenu(false);
                     }}
                   >
-                    📸 Photos ({photos.length})
+                    Photos ({photos.length})
                   </button>
                   <button
                     type="button"
@@ -1406,18 +1502,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       setShowExtrasMenu(false);
                     }}
                   >
-                    🕯️ Plan Date
-                  </button>
-                  <button
-                    type="button"
-                    className={`ad-extras-item ${activeDrawer === 'store' ? 'active' : ''}`}
-                    onClick={() => {
-                      setActiveBrandId('flipkart_minutes');
-                      setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
-                      setShowExtrasMenu(false);
-                    }}
-                  >
-                    🛍️ Offers &amp; Cafes
+                    Plan Date
                   </button>
                   <button
                     type="button"
@@ -1427,7 +1512,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       setShowExtrasMenu(false);
                     }}
                   >
-                    💬 Flirt Lines
+                    Flirt Lines
                   </button>
                   <button
                     type="button"
@@ -1437,7 +1522,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       setShowExtrasMenu(false);
                     }}
                   >
-                    🌙 3D Rooftop
+                    3D Rooftop
                   </button>
                   <button
                     type="button"
@@ -1447,7 +1532,17 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       setShowExtrasMenu(false);
                     }}
                   >
-                    🗺️ Treasure Hunt
+                    Treasure Hunt
+                  </button>
+                  <button
+                    type="button"
+                    className="ad-extras-item"
+                    onClick={() => {
+                      setShowSafetyModal(true);
+                      setShowExtrasMenu(false);
+                    }}
+                  >
+                    Room Lock
                   </button>
                   <button
                     type="button"
@@ -1458,10 +1553,16 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                       if (next) playIncomingMessageSound(true, 'guest');
                     }}
                   >
-                    {soundEnabled ? '🔔 Sound: On' : '🔇 Sound: Off'}
+                    {soundEnabled ? 'Sound: On' : 'Sound: Off'}
                   </button>
                 </div>
               )}
+
+              <MemeStudioDrawer
+                open={activeDrawer === 'memes'}
+                onClose={() => setActiveDrawer('none')}
+                onSendMeme={handleSendMeme}
+              />
 
               <E2eeSafetyModal
                 open={showSafetyModal}
@@ -1736,10 +1837,14 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                             dateMeta={msg.dateMeta}
                             photoMeta={msg.photoMeta}
                             voiceMeta={msg.voiceMeta}
+                            memeMeta={msg.memeMeta}
+                            reactions={msg.reactions}
+                            viewerRole="guest"
                             isMine={msg.senderRole === 'guest'}
                             seenAt={msg.seenAt}
                             onOpenBrandDrawer={handleOpenBrandDrawer}
                             onSavePhoto={downloadDataUrl}
+                            onReact={handleReactMessage}
                           />
                           <small>
                             {msg.senderRole === 'guest'
@@ -1767,22 +1872,38 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 <div ref={chatEndRef} />
               </div>
 
-              <form className="ad-chat-input guest-chat-form" onSubmit={sendMessage}>
-                <ChatMediaInputActions
-                  onSendVoiceNote={handleSendVoiceNote}
-                  onSendLiveCameraSnap={handleSendLiveCameraSnap}
-                  disabled={busy}
-                />
-                <input
-                  type="text"
-                  placeholder={`Message ${connection.creatorDisplayName}...`}
+              <div className="ad-composer-dock">
+                <ChatFormatToolbar
+                  inputRef={chatInputRef}
                   value={messageBody}
-                  onChange={(e) => setMessageBody(e.target.value)}
+                  onChange={setMessageBody}
+                  activeDrawer={activeDrawer}
+                  onOpenMemes={() =>
+                    setActiveDrawer((prev) => (prev === 'memes' ? 'none' : 'memes'))
+                  }
+                  onOpenBrands={() => {
+                    setActiveBrandId('flipkart_minutes');
+                    setActiveDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                  }}
                 />
-                <button type="submit" className="ad-btn ad-btn-primary guest-btn guest-btn-primary">
-                  Send ♥
-                </button>
-              </form>
+                <form className="ad-chat-input guest-chat-form" onSubmit={sendMessage}>
+                  <ChatMediaInputActions
+                    onSendVoiceNote={handleSendVoiceNote}
+                    onSendLiveCameraSnap={handleSendLiveCameraSnap}
+                    disabled={busy}
+                  />
+                  <input
+                    ref={chatInputRef}
+                    type="text"
+                    placeholder={`Message ${connection.creatorDisplayName}... (try *bold* or ||whisper||)`}
+                    value={messageBody}
+                    onChange={(e) => setMessageBody(e.target.value)}
+                  />
+                  <button type="submit" className="ad-btn ad-btn-primary ad-send-btn guest-btn guest-btn-primary">
+                    Send
+                  </button>
+                </form>
+              </div>
             </div>
           </section>
         )}

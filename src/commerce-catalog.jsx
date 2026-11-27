@@ -43,6 +43,11 @@ import {
   triggerFlirtyBotChallenge
 } from './traffic-control';
 import { resilientApiRequest } from './couple-sync';
+import {
+  renderFormattedChatText,
+  MemeMessageCard,
+  MessageReactionBar
+} from './chat-format-memes';
 
 export {
   APP_VERSION,
@@ -299,6 +304,9 @@ function renderTextWithClickableAdLinks(text, onOpenBrandDrawer) {
   return parts.map((part, idx) => {
     if (!part) return null;
     const clean = part.replace(/^@/, '').toLowerCase().trim();
+    if (!clean || clean.length < 2) {
+      return <React.Fragment key={idx}>{part}</React.Fragment>;
+    }
     let matchedBrand =
       brandCatalog.find((b) => b.id === clean || b.name.toLowerCase().includes(clean)) ||
       brandCatalog.find((b) => b.keywords.some((kw) => kw.toLowerCase() === clean));
@@ -495,15 +503,27 @@ export function MessageWithBrandCards({
   dateMeta,
   photoMeta,
   voiceMeta,
+  memeMeta,
+  reactions = {},
+  viewerRole = 'creator',
   isMine = false,
   seenAt = null,
   onOpenBrandDrawer,
-  onSavePhoto
+  onSavePhoto,
+  onReact
 }) {
   return (
     <div className="ad-msg-ad-wrapper">
-      {body && (
-        <p className="ad-msg-text">{renderTextWithClickableAdLinks(body, onOpenBrandDrawer)}</p>
+      {memeMeta ? (
+        <MemeMessageCard memeMeta={memeMeta} />
+      ) : (
+        body && (
+          <p className="ad-msg-text">
+            {renderFormattedChatText(body, (plain) =>
+              renderTextWithClickableAdLinks(plain, onOpenBrandDrawer)
+            )}
+          </p>
+        )
       )}
 
       {voiceMeta?.dataUrl && (
@@ -628,26 +648,24 @@ export function MessageWithBrandCards({
         </div>
       )}
 
-      {isMine && (
-        <div
-          style={{
-            marginTop: '5px',
-            fontSize: '0.68rem',
-            fontWeight: 600,
-            color: seenAt ? '#ffd1e6' : 'rgba(255,255,255,0.56)',
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'flex-end',
-            gap: '8px'
-          }}
-        >
-          <span>
-            {seenAt
-              ? getGenZSeenStatusText(messageId)
-              : '🕊️ Hawa mein gaya · Partner abhi padhne wala hai...'}
+      <div className="ad-msg-footer-row">
+        {onReact && (
+          <MessageReactionBar
+            messageId={messageId}
+            reactions={reactions}
+            myRole={viewerRole}
+            onReact={onReact}
+          />
+        )}
+        {isMine && (
+          <span
+            className="ad-seen-label"
+            style={{ color: seenAt ? '#ff9eb8' : 'rgba(255,255,255,0.48)' }}
+          >
+            {seenAt ? getGenZSeenStatusText(messageId) : 'Sent'}
           </span>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

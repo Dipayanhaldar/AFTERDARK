@@ -659,74 +659,97 @@ describe('Account Isolation & Anti-Hijack Security Suite', () => {
     assert.equal(reapproveAfter.status, 410);
   });
 
-  it('13. Universal APK & Cross-Site Auth Bridge issues one-time secrets, rejects forged completion tokens, and publishes bridge origin metadata', async () => {
-    const cfgRes = await invokeApi('GET', '/api/auth/firebase-config');
-    assert.equal(cfgRes.status, 200);
-    assert.equal(cfgRes.body.googleGroupShield?.enabled, true);
-    assert.equal(cfgRes.body.googleGroupShield?.privacyMaskDefault, true);
-    assert.ok(typeof cfgRes.body.authBridgeOrigin === 'string');
+  it('13. Non-revoked guest with signed ad_g2 token survives serverless cold-start without false revoked 410, and supports memes + reactions', async () => {
+    const { getLocalDatabase } = await import('../api/local-db.js');
+    const { parseFormattedSegments, applyFormatToken, sanitizeMemePayload } = await import('./chat-format-utils.js');
 
-    const initRes = await invokeApi('POST', '/api/auth/bridge/init', {
+    // Pure formatting & meme logic assertions
+    const segments = parseFormattedSegments('Hey *bold* _italic_ ~nah~ ||secret||');
+    assert.deepEqual(
+      segments.map((s) => `${s.type}:${s.value}`),
+      ['text:Hey ', 'bold:bold', 'text: ', 'italic:italic', 'text: ', 'strike:nah', 'text: ', 'whisper:secret']
+    );
+    const wrapped = applyFormatToken('hello world', 'whisper', 6, 11);
+    assert.equal(wrapped.text, 'hello ||world||');
+    const sanitizedMeme = sanitizeMemePayload({
+      id: 'chai_date',
+      title: 'Chai & Gossip',
+      topText: 'NOT ASKING FOR MUCH',
+      bottomText: 'JUST 11 PM CHAI',
+      palette: 'gold'
+    });
+    assert.equal(sanitizedMeme.palette, 'gold');
+
+    // Create a brand new non-revoked room for User A
+    const inv2 = await invokeApi('POST', '/api/invites', {
       body: {
-        origin: 'capacitor://localhost',
-        platform: 'android-apk',
-        hideEmail: true,
-        groupAlias: 'couples@googlegroups.com'
+        creatorCustomName: 'Aarav',
+        partnerCustomName: 'Meera',
+        recipientHint: 'Meera',
+        deviceId: `creator_dev_a_${suffix}`
       },
-      headers: { 'x-device-id': `apk_dev_${suffix}` }
+      headers: {
+        authorization: `Bearer ${userAToken}`,
+        'x-device-id': `creator_dev_a_${suffix}`
+      }
     });
-    assert.equal(initRes.status, 201);
-    assert.ok(initRes.body.bridgeId.startsWith('brg_'));
-    assert.ok(initRes.body.bridgeSecret.length >= 24);
-    assert.match(initRes.body.pairingCode, /^[A-F0-9]{6}$/);
+    assert.equal(inv2.status, 201);
 
-    const statusRes = await invokeApi(
-      'GET',
-      `/api/auth/bridge/status?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`
-    );
-    assert.equal(statusRes.status, 200);
-    assert.equal(statusRes.body.status, 'pending');
-    assert.equal(statusRes.body.hideEmail, true);
-    assert.equal(statusRes.body.groupAlias, 'couples@googlegroups.com');
-
-    // Poll without secret must fail with 401
-    const pollNoSecret = await invokeApi(
-      'GET',
-      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`
-    );
-    assert.equal(pollNoSecret.status, 401);
-
-    // Poll with wrong secret must fail with 403
-    const pollWrongSecret = await invokeApi(
-      'GET',
-      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`,
-      {
-        headers: { 'x-bridge-secret': 'wrong_secret_value_000000000000' }
-      }
-    );
-    assert.equal(pollWrongSecret.status, 403);
-
-    // Poll with valid secret returns pending before completion
-    const pollValid = await invokeApi(
-      'GET',
-      `/api/auth/bridge/poll?bridgeId=${encodeURIComponent(initRes.body.bridgeId)}`,
-      {
-        headers: { 'x-bridge-secret': initRes.body.bridgeSecret }
-      }
-    );
-    assert.equal(pollValid.status, 200);
-    assert.equal(pollValid.body.status, 'pending');
-
-    // Completing bridge with forged JWT must fail with 401
-    const completeForged = await invokeApi('POST', '/api/auth/bridge/complete', {
+    const approve2 = await invokeApi('POST', `/api/guest/invites/${inv2.body.inviteToken}/approve`, {
       body: {
-        bridgeId: initRes.body.bridgeId,
-        idToken: 'fake.jwt.token',
-        hideEmail: true,
-        groupAlias: 'couples@googlegroups.com'
+        otpCode: inv2.body.verificationCode,
+        guestDisplayName: 'Meera',
+        ageConfirmed: true,
+        deviceId: `partner_dev_2_${suffix}`
+      },
+      headers: {
+        'x-device-id': `partner_dev_2_${suffix}`,
+        'x-forwarded-for': '203.0.113.22'
       }
     });
-    assert.equal(completeForged.status, 401);
+    assert.equal(approve2.status, 200);
+    const conn2Id = approve2.body.connection.id;
+    const guest2Token = approve2.body.guestSessionToken;
+
+    // Guest drops a meme and Creator reacts to it
+    const memePost = await invokeApi('POST', `/api/guest/connections/${conn2Id}/messages`, {
+      body: {
+        body: 'Sent a meme: Chai & Gossip',
+        memeMeta: sanitizedMeme
+      },
+      headers: {
+        authorization: `Bearer ${guest2Token}`,
+        'x-device-id': `partner_dev_2_${suffix}`
+      }
+    });
+    assert.equal(memePost.status, 201);
+    assert.equal(memePost.body.message.memeMeta.id, 'chai_date');
+
+    const reactRes = await invokeApi('POST', `/api/connections/${conn2Id}/messages/${memePost.body.message.id}/react`, {
+      body: { emoji: '❤️' },
+      headers: {
+        authorization: `Bearer ${userAToken}`,
+        'x-device-id': `creator_dev_a_${suffix}`
+      }
+    });
+    assert.equal(reactRes.status, 200);
+    assert.equal(reactRes.body.reactions.creator, '❤️');
+
+    // Simulate serverless cold-start (remove in-memory guest_sessions & connections doc, WITHOUT revoking!)
+    const db = await getLocalDatabase();
+    await db.collection('guest_sessions').deleteMany({ inviteToken: inv2.body.inviteToken });
+    await db.collection('connections').deleteMany({ inviteToken: inv2.body.inviteToken });
+
+    // Guest calling /api/guest/me MUST succeed (HTTP 200) and NOT falsely claim "QR Code & Link Revoked"!
+    const coldMe = await invokeApi('GET', '/api/guest/me', {
+      headers: {
+        authorization: `Bearer ${guest2Token}`,
+        'x-device-id': `partner_dev_2_${suffix}`
+      }
+    });
+    assert.equal(coldMe.status, 200);
+    assert.equal(coldMe.body.connection.guestDisplayName, 'Meera');
+    assert.equal(coldMe.body.connection.creatorDisplayName, 'Aarav');
   });
 });
 

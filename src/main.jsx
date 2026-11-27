@@ -44,20 +44,13 @@ import {
   subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
-import {
-  signInWithGoogleAccount,
-  signOutGoogleAccount,
-  startGoogleAuthBridge,
-  pollGoogleAuthBridge,
-  consumeGoogleRedirectSignIn,
-  getAuthBridgeIdFromLocation
-} from './google-auth';
+import { signInWithGoogleAccount, signOutGoogleAccount } from './google-auth';
 import { syncRoomToFirestore, revokeRoomInFirestore } from './firebase';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { GuestApp } from './GuestApp';
 import { ThreeRomanticScene } from './ThreeRomanticScene';
 import { E2eeSafetyModal } from './E2eeSafetyModal';
-import { GoogleAuthBridgeView, GooglePrivacyShieldPanel } from './GoogleAuthBridgeView';
+import { ChatFormatToolbar, MemeStudioDrawer } from './chat-format-memes';
 import './style.css';
 
 purgeStaleServiceWorkers();
@@ -270,7 +263,8 @@ function mergeMessagesStable(prev, incoming) {
       if (
         a.id !== b.id ||
         (a.body || a.text) !== (b.body || b.text) ||
-        (a.seenAt || null) !== (b.seenAt || null)
+        (a.seenAt || null) !== (b.seenAt || null) ||
+        JSON.stringify(a.reactions || {}) !== JSON.stringify(b.reactions || {})
       ) {
         identical = false;
         break;
@@ -363,9 +357,6 @@ function App() {
   const [showSafetyModal, setShowSafetyModal] = useState(false);
   const [showMoreInviteOptions, setShowMoreInviteOptions] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
-  const [hideEmailWithShield, setHideEmailWithShield] = useState(true);
-  const [googleGroupAlias, setGoogleGroupAlias] = useState('');
-  const [bridgeSession, setBridgeSession] = useState(null);
   const [activeBrandId, setActiveBrandId] = useState('flipkart_minutes');
   const [userCity, setUserCity] = useState('Hyderabad');
   const [soundEnabled, setSoundEnabled] = useState(true);
@@ -421,6 +412,7 @@ function App() {
   }, []);
 
   const chatEndRef = useRef(null);
+  const chatInputRef = useRef(null);
 
   const inviteLinks = useMemo(() => {
     if (!activeInvite?.inviteToken) {
@@ -784,56 +776,6 @@ function App() {
     }
   }, [token]);
 
-  // Complete mobile browser redirect Google Sign-In if returning from signInWithRedirect
-  useEffect(() => {
-    if (token) return undefined;
-    let active = true;
-    consumeGoogleRedirectSignIn(resilientApiRequest).then((res) => {
-      if (!active || !res?.ok || !res?.sessionToken || !res?.user) return;
-      completeCreatorGoogleSession(res);
-    });
-    return () => {
-      active = false;
-    };
-  }, [token]);
-
-  // Poll Universal APK / Cross-Site Google Auth Bridge while active
-  useEffect(() => {
-    if (!bridgeSession?.bridgeId || !bridgeSession?.bridgeSecret || token) return undefined;
-    let cancelled = false;
-    const pollBridge = async () => {
-      if (cancelled) return;
-      try {
-        const res = await pollGoogleAuthBridge(
-          bridgeSession.bridgeId,
-          bridgeSession.bridgeSecret,
-          resilientApiRequest
-        );
-        if (cancelled) return;
-        if (res?.status === 'completed' && res.sessionToken && res.user) {
-          setBridgeSession(null);
-          completeCreatorGoogleSession(res);
-        }
-      } catch (err) {
-        if (!cancelled && (err?.status === 410 || err?.status === 404)) {
-          setBridgeSession(null);
-        }
-      }
-    };
-    const timer = setInterval(pollBridge, 2000);
-    const onMsg = (evt) => {
-      if (evt?.data?.type === 'AFTERDARK_AUTH_BRIDGE_DONE' && evt.data.bridgeId === bridgeSession.bridgeId) {
-        pollBridge();
-      }
-    };
-    window.addEventListener('message', onMsg);
-    return () => {
-      cancelled = true;
-      clearInterval(timer);
-      window.removeEventListener('message', onMsg);
-    };
-  }, [bridgeSession?.bridgeId, bridgeSession?.bridgeSecret, token]);
-
   useEffect(() => {
     if (activeConnection && token) {
       loadConnectionDetails(activeConnection, token);
@@ -1037,76 +979,39 @@ function App() {
     }
   }
 
-  function completeCreatorGoogleSession(result) {
-    isolateCreatorCacheForUser(result.user);
-    resetAccountWorkspaceState();
-    localStorage.setItem(SESSION_KEY, result.sessionToken);
-    try {
-      localStorage.setItem(USER_CACHE_KEY, JSON.stringify(result.user));
-    } catch {
-      // ignore
-    }
-    setUser(result.user);
-    setToken(result.sessionToken);
-    setGeneratorForm((prev) => ({
-      ...prev,
-      creatorCustomName: result.user?.displayName || prev.creatorCustomName || ''
-    }));
-    const shieldedLabel = result.user.privacyShield
-      ? `Shielded: ${result.user.maskedEmail || result.user.email} · Group: ${result.user.groupAlias || 'Protected'}`
-      : result.user.email;
-    setStatusMessage(
-      `✅ Signed in with Google as ${result.user.displayName} (${shieldedLabel})! Generate or share your 1-on-1 Couple QR ♥`
-    );
-    setTab('invite');
-  }
-
   async function handleGoogleSignIn() {
     clearBanners();
     requestNativeNotificationPermission();
     setGoogleBusy(true);
     try {
-      const result = await signInWithGoogleAccount(resilientApiRequest, {
-        hideEmail: hideEmailWithShield,
-        groupAlias: googleGroupAlias
-      });
-      if (result.cancelled || result.redirecting) {
-        return;
-      }
-      if (result.requiresBridge && result.bridge) {
-        setBridgeSession(result.bridge);
-        setStatusMessage(
-          result.bridgeReason ||
-            'Open the Google Sign-In link below in your browser to unlock this APK or published site.'
-        );
+      const result = await signInWithGoogleAccount(resilientApiRequest);
+      if (result.cancelled) {
         return;
       }
       if (!result.ok || !result.sessionToken || !result.user) {
         setErrorMessage(result.error || 'Google Sign-In could not complete. Please try again.');
         return;
       }
-      completeCreatorGoogleSession(result);
+      isolateCreatorCacheForUser(result.user);
+      resetAccountWorkspaceState();
+      localStorage.setItem(SESSION_KEY, result.sessionToken);
+      try {
+        localStorage.setItem(USER_CACHE_KEY, JSON.stringify(result.user));
+      } catch {
+        // ignore
+      }
+      setUser(result.user);
+      setToken(result.sessionToken);
+      setGeneratorForm((prev) => ({
+        ...prev,
+        creatorCustomName: result.user?.displayName || prev.creatorCustomName || ''
+      }));
+      setStatusMessage(
+        `✅ Signed in with Google as ${result.user.displayName} (${result.user.email})! Generate or share your 1-on-1 Couple QR ♥`
+      );
+      setTab('invite');
     } catch (error) {
       setErrorMessage(error?.message || 'Google Sign-In failed.');
-    } finally {
-      setGoogleBusy(false);
-    }
-  }
-
-  async function handleStartUniversalBridge() {
-    clearBanners();
-    setGoogleBusy(true);
-    try {
-      const bridge = await startGoogleAuthBridge(resilientApiRequest, {
-        hideEmail: hideEmailWithShield,
-        groupAlias: googleGroupAlias
-      });
-      setBridgeSession(bridge);
-      setStatusMessage(
-        `Universal Google Auth Bridge ready (Code ${bridge.pairingCode}). Tap "Continue Google Sign-In in Browser ↗" below.`
-      );
-    } catch (error) {
-      setErrorMessage(error?.message || 'Could not start Google Auth Bridge.');
     } finally {
       setGoogleBusy(false);
     }
@@ -1306,6 +1211,65 @@ function App() {
       }, 80);
     } catch (error) {
       setErrorMessage(error.message);
+    }
+  }
+
+  async function handleSendMeme(memeMeta) {
+    if (!activeConnection || !memeMeta) return;
+    clearBanners();
+    try {
+      playOutgoingMessageSound(soundEnabled, 'creator');
+      await resilientApiRequest(
+        `/connections/${activeConnection.id}/messages`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            body: `Sent a meme: ${memeMeta.title}`,
+            text: `Sent a meme: ${memeMeta.title}`,
+            memeMeta
+          })
+        },
+        token,
+        {
+          token: activeConnection.inviteToken || activeInvite?.inviteToken || '',
+          otp: activeConnection.verificationCode || activeInvite?.verificationCode || ''
+        }
+      );
+      setActiveChatDrawer('none');
+      await loadConnectionDetails(activeConnection, token);
+      setTimeout(() => {
+        chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, 80);
+    } catch (error) {
+      setErrorMessage(error.message);
+    }
+  }
+
+  async function handleReactMessage(messageId, emoji) {
+    if (!activeConnection || !messageId || !emoji) return;
+    setMessages((prev) =>
+      prev.map((m) => {
+        if (m.id !== messageId) return m;
+        const nextReactions = { ...(m.reactions || {}) };
+        if (nextReactions.creator === emoji) {
+          delete nextReactions.creator;
+        } else {
+          nextReactions.creator = emoji;
+        }
+        return { ...m, reactions: nextReactions };
+      })
+    );
+    try {
+      await resilientApiRequest(
+        `/connections/${activeConnection.id}/messages/${messageId}/react`,
+        {
+          method: 'POST',
+          body: JSON.stringify({ emoji })
+        },
+        token
+      );
+    } catch {
+      // optimistic UI already updated; next poll syncs
     }
   }
 
@@ -1581,18 +1545,8 @@ function App() {
               >
                 Private Chat {activeConnection?.status === 'active' ? '●' : ''}
               </button>
-              <div
-                className="ad-user-chip"
-                title={
-                  user.privacyShield
-                    ? `Privacy Shield Active · ${user.groupAlias || user.maskedEmail}`
-                    : user.email
-                }
-              >
-                <span>
-                  {user.displayName}
-                  {user.privacyShield ? ' 🛡️' : ''}
-                </span>
+              <div className="ad-user-chip">
+                <span>{user.displayName}</span>
                 <button type="button" className="ad-signout-mini" onClick={handleLogout}>
                   Sign Out
                 </button>
@@ -1642,28 +1596,28 @@ function App() {
         {!user ? (
           <section className="ad-hero">
             <div className="ad-hero-copy">
-              <span className="ad-tag">END-TO-END ENCRYPTED · ONE-TO-ONE</span>
+              <span className="ad-eyebrow">PRIVATE SPACE FOR TWO</span>
               <h1>
-                One Private Link. <br />
+                One Private Room. <br />
                 <span>Just the Two of You.</span>
               </h1>
               <p className="ad-lead">
-                Create one revocable QR &amp; 6-digit passcode room with zero-knowledge ECDH P-256
-                encryption. Your partner joins directly from any browser without creating an account.
+                Share a QR or 6-digit code and drop straight into late-night chats, relatable memes,
+                secret whispers, and date plans — no account needed for your partner.
               </p>
 
-              <div className="ad-hero-specs" aria-label="Security architecture highlights">
+              <div className="ad-hero-specs" aria-label="What makes AFTERDARK different">
                 <div className="ad-hero-spec-row">
-                  <strong>Zero-Knowledge ECDH P-256 + AES-256-GCM</strong>
-                  <span>Device keys never leave your browser; verify with a 30-digit Safety Number.</span>
+                  <strong>Expressive Chat &amp; Secret Whispers</strong>
+                  <span>Format messages in bold, italic, or tap-to-reveal whispers with live emoji reactions.</span>
                 </div>
                 <div className="ad-hero-spec-row">
-                  <strong>Single-Partner Device Lock</strong>
-                  <span>One active 6-digit OTP &amp; QR at a time — no third person can enter in between.</span>
+                  <strong>Built-In Gen-Z &amp; Desi Memes</strong>
+                  <span>Drop ready-made dating memes or remix captions right inside your conversation.</span>
                 </div>
                 <div className="ad-hero-spec-row">
-                  <strong>One-Tap Permanent Revoke</strong>
-                  <span>Instantly closes the room, wipes chat history, and locks out the guest session.</span>
+                  <strong>Instant Date &amp; Brand Drops</strong>
+                  <span>Tap mentioned cravings, cafes, or gifts to open curated Indian brands and plan dates.</span>
                 </div>
               </div>
             </div>
@@ -1700,16 +1654,6 @@ function App() {
                   onClick={handleGoogleSignIn}
                   busy={googleBusy || busy}
                   label="Continue with Google Account"
-                />
-                <GooglePrivacyShieldPanel
-                  hideEmail={hideEmailWithShield}
-                  onToggleHideEmail={setHideEmailWithShield}
-                  groupAlias={googleGroupAlias}
-                  onChangeGroupAlias={setGoogleGroupAlias}
-                  bridgeSession={bridgeSession}
-                  onStartBridge={handleStartUniversalBridge}
-                  onCancelBridge={() => setBridgeSession(null)}
-                  busy={googleBusy || busy}
                 />
                 <div
                   style={{
@@ -2153,33 +2097,43 @@ function App() {
               </div>
             ) : (
               <div className="ad-card ad-focused-chat-shell">
-                {/* Clean, Uncluttered Chat Header */}
+                {/* Clean, Gen-Z Dating App Chat Header */}
                 <div className="ad-chat-header ad-chat-header-clean">
                   <div className="ad-chat-title-group">
-                    <h2>
-                      {activeConnection.peerDisplayName}
-                    </h2>
+                    <h2>{activeConnection.peerDisplayName}</h2>
                     <span className="ad-chat-live-meta">
-                      ● Live 1-on-1 · End-to-End Encrypted
+                      Private chat · Just you two
                     </span>
                   </div>
 
                   <div className="ad-chat-compact-actions">
                     <button
                       type="button"
-                      className="ad-tool-btn ad-e2ee-shield-btn"
-                      onClick={() => setShowSafetyModal(true)}
-                      title="Verify ECDH P-256 End-to-End Encryption Safety Number"
+                      className={`ad-tool-btn ${activeChatDrawer === 'memes' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'memes' ? 'none' : 'memes'));
+                        setShowExtrasMenu(false);
+                      }}
                     >
-                      🔒 E2EE
+                      Memes
                     </button>
                     <button
                       type="button"
-                      className={`ad-tool-btn ${showExtrasMenu || activeChatDrawer !== 'none' ? 'active' : ''}`}
+                      className={`ad-tool-btn ${activeChatDrawer === 'store' ? 'active' : ''}`}
+                      onClick={() => {
+                        setActiveChatDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      Brands
+                    </button>
+                    <button
+                      type="button"
+                      className={`ad-tool-btn ${showExtrasMenu ? 'active' : ''}`}
                       onClick={() => setShowExtrasMenu((prev) => !prev)}
                       aria-expanded={showExtrasMenu}
                     >
-                      Extras {showExtrasMenu ? '▴' : '▾'}
+                      More {showExtrasMenu ? '▴' : '▾'}
                     </button>
                     <button
                       type="button"
@@ -2192,7 +2146,7 @@ function App() {
                   </div>
                 </div>
 
-                {/* Compact Toggleable Extras Menu (Replaces 8-button sprawl + always-open brand strip) */}
+                {/* Compact Toggleable More Menu */}
                 {showExtrasMenu && (
                   <div className="ad-extras-menu" role="menu">
                     <button
@@ -2203,7 +2157,7 @@ function App() {
                         setShowExtrasMenu(false);
                       }}
                     >
-                      📸 Photos ({photos.length})
+                      Photos ({photos.length})
                     </button>
                     <button
                       type="button"
@@ -2213,17 +2167,7 @@ function App() {
                         setShowExtrasMenu(false);
                       }}
                     >
-                      🕯️ Plan Date
-                    </button>
-                    <button
-                      type="button"
-                      className={`ad-extras-item ${activeChatDrawer === 'store' ? 'active' : ''}`}
-                      onClick={() => {
-                        setActiveChatDrawer((prev) => (prev === 'store' ? 'none' : 'store'));
-                        setShowExtrasMenu(false);
-                      }}
-                    >
-                      🛍️ Offers &amp; Cafes
+                      Plan Date
                     </button>
                     <button
                       type="button"
@@ -2233,7 +2177,7 @@ function App() {
                         setShowExtrasMenu(false);
                       }}
                     >
-                      💬 Flirt Lines
+                      Flirt Lines
                     </button>
                     <button
                       type="button"
@@ -2243,7 +2187,7 @@ function App() {
                         setShowExtrasMenu(false);
                       }}
                     >
-                      🌙 3D Rooftop
+                      3D Rooftop
                     </button>
                     <button
                       type="button"
@@ -2253,7 +2197,17 @@ function App() {
                         setShowExtrasMenu(false);
                       }}
                     >
-                      🗺️ Treasure Hunt
+                      Treasure Hunt
+                    </button>
+                    <button
+                      type="button"
+                      className="ad-extras-item"
+                      onClick={() => {
+                        setShowSafetyModal(true);
+                        setShowExtrasMenu(false);
+                      }}
+                    >
+                      Room Lock
                     </button>
                     <button
                       type="button"
@@ -2264,10 +2218,16 @@ function App() {
                         if (next) playIncomingMessageSound(true, 'creator');
                       }}
                     >
-                      {soundEnabled ? '🔔 Sound: On' : '🔇 Sound: Off'}
+                      {soundEnabled ? 'Sound: On' : 'Sound: Off'}
                     </button>
                   </div>
                 )}
+
+                <MemeStudioDrawer
+                  open={activeChatDrawer === 'memes'}
+                  onClose={() => setActiveChatDrawer('none')}
+                  onSendMeme={handleSendMeme}
+                />
 
                 <E2eeSafetyModal
                   open={showSafetyModal}
@@ -2547,10 +2507,14 @@ function App() {
                               dateMeta={msg.dateMeta}
                               photoMeta={msg.photoMeta}
                               voiceMeta={msg.voiceMeta}
+                              memeMeta={msg.memeMeta}
+                              reactions={msg.reactions}
+                              viewerRole="creator"
                               isMine={msg.senderRole === 'creator'}
                               seenAt={msg.seenAt}
                               onOpenBrandDrawer={handleOpenBrandDrawer}
                               onSavePhoto={downloadDataUrl}
+                              onReact={handleReactMessage}
                             />
                             <small>
                               {msg.senderRole === 'creator'
@@ -2578,22 +2542,37 @@ function App() {
                   <div ref={chatEndRef} />
                 </div>
 
-                <form className="ad-chat-input" onSubmit={handleSendMessage}>
-                  <ChatMediaInputActions
-                    onSendVoiceNote={handleSendVoiceNote}
-                    onSendLiveCameraSnap={handleSendLiveCameraSnap}
-                    disabled={busy}
-                  />
-                  <input
-                    type="text"
-                    placeholder={`Message ${activeConnection.peerDisplayName}...`}
+                <div className="ad-composer-dock">
+                  <ChatFormatToolbar
+                    inputRef={chatInputRef}
                     value={messageInput}
-                    onChange={(e) => setMessageInput(e.target.value)}
+                    onChange={setMessageInput}
+                    activeDrawer={activeChatDrawer}
+                    onOpenMemes={() =>
+                      setActiveChatDrawer((prev) => (prev === 'memes' ? 'none' : 'memes'))
+                    }
+                    onOpenBrands={() =>
+                      setActiveChatDrawer((prev) => (prev === 'store' ? 'none' : 'store'))
+                    }
                   />
-                  <button type="submit" className="ad-btn ad-btn-primary">
-                    Send ♥
-                  </button>
-                </form>
+                  <form className="ad-chat-input" onSubmit={handleSendMessage}>
+                    <ChatMediaInputActions
+                      onSendVoiceNote={handleSendVoiceNote}
+                      onSendLiveCameraSnap={handleSendLiveCameraSnap}
+                      disabled={busy}
+                    />
+                    <input
+                      ref={chatInputRef}
+                      type="text"
+                      placeholder={`Message ${activeConnection.peerDisplayName}... (try *bold* or ||whisper||)`}
+                      value={messageInput}
+                      onChange={(e) => setMessageInput(e.target.value)}
+                    />
+                    <button type="submit" className="ad-btn ad-btn-primary ad-send-btn">
+                      Send
+                    </button>
+                  </form>
+                </div>
               </div>
             )}
           </section>
@@ -2607,10 +2586,7 @@ function App() {
 // Whenever a Guest scans the QR Code or opens the link (`/?invite=<token>` or `/guest` or `/invite/<token>`),
 // mount ONLY the standalone login-free <GuestApp /> so it NEVER returns 404 on any host!
 const rootElement = document.getElementById('root');
-const authBridgeId = getAuthBridgeIdFromLocation();
-if (authBridgeId) {
-  createRoot(rootElement).render(<GoogleAuthBridgeView bridgeId={authBridgeId} />);
-} else if (isGuestInviteLocation()) {
+if (isGuestInviteLocation()) {
   createRoot(rootElement).render(<GuestApp />);
 } else {
   createRoot(rootElement).render(<App />);
