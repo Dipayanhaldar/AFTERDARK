@@ -18,10 +18,17 @@ jobs:
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
       - name: Install dependencies
-        run: npm install
+        run: npm install --no-audit --no-fund
       - name: Check serverless API syntax
         run: node --check 'api/[...route].js'
+      - name: Run unit and security test suite
+        run: npm test
       - name: Build frontend
         run: npm run build
+      - name: Verify standalone guest-site build
+        working-directory: ./guest-site
+        run: |
+          npm install --no-audit --no-fund
+          npm run build

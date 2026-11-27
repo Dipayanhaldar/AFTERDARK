@@ -15,7 +15,12 @@ import {
   onAuthStateChanged,
   GoogleAuthProvider
 } from 'firebase/auth';
-import { auth, googleProvider, syncUserProfileToFirestore } from './firebase.js';
+import {
+  auth,
+  ensureFirebaseReady,
+  googleProvider,
+  syncUserProfileToFirestore
+} from './firebase.js';
 import {
   resilientApiRequest,
   isCapacitorNativeOrigin,
@@ -141,12 +146,13 @@ export async function completeGoogleAuthBridge(
   apiFn = resilientApiRequest,
   { hideEmail = true, groupAlias = '' } = {}
 ) {
-  if (!auth) {
+  const activeAuth = auth || (await ensureFirebaseReady(apiFn)).auth;
+  if (!activeAuth) {
     return { ok: false, error: 'Firebase Authentication is not configured on this host.' };
   }
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(activeAuth, googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedGoogleAccessToken = credential?.accessToken || 'firebase-verified';
 
@@ -190,9 +196,11 @@ export async function completeGoogleAuthBridge(
 }
 
 export async function consumeGoogleRedirectSignIn(apiFn = resilientApiRequest) {
-  if (!auth || typeof window === 'undefined') return null;
+  if (typeof window === 'undefined') return null;
+  const activeAuth = auth || (await ensureFirebaseReady(apiFn)).auth;
+  if (!activeAuth) return null;
   try {
-    const result = await getRedirectResult(auth);
+    const result = await getRedirectResult(activeAuth);
     if (!result?.user) return null;
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedGoogleAccessToken = credential?.accessToken || 'firebase-verified';
@@ -262,7 +270,8 @@ export async function signInWithGoogleAccount(
     }
   }
 
-  if (!auth) {
+  const activeAuth = auth || (await ensureFirebaseReady(apiFn)).auth;
+  if (!activeAuth) {
     return {
       ok: false,
       error: 'Firebase Authentication is not configured. Please sign in with your email and password.'
@@ -271,7 +280,7 @@ export async function signInWithGoogleAccount(
 
   try {
     isSigningIn = true;
-    const result = await signInWithPopup(auth, googleProvider);
+    const result = await signInWithPopup(activeAuth, googleProvider);
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedGoogleAccessToken = credential?.accessToken || 'firebase-verified';
 
@@ -341,7 +350,7 @@ export async function signInWithGoogleAccount(
           PENDING_REDIRECT_PRIVACY_KEY,
           JSON.stringify({ hideEmail: hideEmail !== false, groupAlias: cleanGroup })
         );
-        await signInWithRedirect(auth, googleProvider);
+        await signInWithRedirect(activeAuth, googleProvider);
         return { ok: false, redirecting: true };
       } catch {
         const bridge = await startGoogleAuthBridge(apiFn, { hideEmail, groupAlias: cleanGroup }).catch(() => null);

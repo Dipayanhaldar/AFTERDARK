@@ -16,12 +16,54 @@ import {
   updateDoc,
   serverTimestamp
 } from 'firebase/firestore';
-import firebaseConfig from '../firebase-applet-config.json';
 import {
   maskEmailAddress,
   normalizeGoogleGroupEmail,
   derivePrivateGroupHandle
 } from './auth-privacy.js';
+
+const optionalConfigModules =
+  typeof import.meta !== 'undefined' && typeof import.meta.glob === 'function'
+    ? import.meta.glob('../firebase-applet-config.json', { eager: true, import: 'default' })
+    : {};
+const bundledAppletConfig = optionalConfigModules['../firebase-applet-config.json'] || {};
+const viteEnv = (typeof import.meta !== 'undefined' && import.meta.env) || {};
+
+function resolveFirebaseConfig(override = {}) {
+  const projectId = String(
+    override.projectId || viteEnv.VITE_FIREBASE_PROJECT_ID || bundledAppletConfig.projectId || ''
+  ).trim();
+  const apiKey = String(
+    override.apiKey || viteEnv.VITE_FIREBASE_API_KEY || bundledAppletConfig.apiKey || ''
+  ).trim();
+  const authDomain = String(
+    override.authDomain ||
+      viteEnv.VITE_FIREBASE_AUTH_DOMAIN ||
+      bundledAppletConfig.authDomain ||
+      (projectId ? `${projectId}.firebaseapp.com` : '')
+  ).trim();
+  const appId = String(
+    override.appId || viteEnv.VITE_FIREBASE_APP_ID || bundledAppletConfig.appId || ''
+  ).trim();
+  const firestoreDatabaseId = String(
+    override.firestoreDatabaseId ||
+      viteEnv.VITE_FIREBASE_DATABASE_ID ||
+      bundledAppletConfig.firestoreDatabaseId ||
+      ''
+  ).trim();
+
+  return {
+    ...bundledAppletConfig,
+    ...override,
+    apiKey,
+    authDomain,
+    projectId,
+    appId,
+    firestoreDatabaseId
+  };
+}
+
+let activeFirebaseConfig = resolveFirebaseConfig();
 
 export const OperationType = Object.freeze({
   CREATE: 'create',
@@ -36,29 +78,54 @@ let appInstance = null;
 let authInstance = null;
 let dbInstance = null;
 
-function ensureFirebaseInitialized() {
-  if (!firebaseConfig?.apiKey || !firebaseConfig?.projectId) {
-    return { app: null, auth: null, db: null };
+function ensureFirebaseInitialized(overrideConfig = null) {
+  if (overrideConfig) {
+    activeFirebaseConfig = resolveFirebaseConfig(overrideConfig);
+  }
+  if (!activeFirebaseConfig?.apiKey || !activeFirebaseConfig?.projectId) {
+    return { app: appInstance, auth: authInstance, db: dbInstance };
   }
   if (!appInstance) {
-    appInstance = getApps().length > 0 ? getApp() : initializeApp(firebaseConfig);
+    appInstance = getApps().length > 0 ? getApp() : initializeApp(activeFirebaseConfig);
   }
   if (!authInstance) {
     authInstance = getAuth(appInstance);
   }
   if (!dbInstance) {
-    dbInstance = firebaseConfig.firestoreDatabaseId
-      ? getFirestore(appInstance, firebaseConfig.firestoreDatabaseId)
+    dbInstance = activeFirebaseConfig.firestoreDatabaseId
+      ? getFirestore(appInstance, activeFirebaseConfig.firestoreDatabaseId)
       : getFirestore(appInstance);
   }
   return { app: appInstance, auth: authInstance, db: dbInstance };
 }
 
 const initialized = ensureFirebaseInitialized();
-export const app = initialized.app;
-export const auth = initialized.auth;
-export const db = initialized.db;
-export const firebaseAppletConfig = firebaseConfig;
+export let app = initialized.app;
+export let auth = initialized.auth;
+export let db = initialized.db;
+export let firebaseAppletConfig = activeFirebaseConfig;
+
+export async function ensureFirebaseReady(apiFn = null) {
+  if (authInstance) {
+    return { app: appInstance, auth: authInstance, db: dbInstance };
+  }
+  if (typeof apiFn === 'function') {
+    try {
+      const discovered = await apiFn('/auth/firebase-config');
+      if (discovered?.configured && discovered?.config?.apiKey && discovered?.config?.projectId) {
+        const next = ensureFirebaseInitialized(discovered.config);
+        app = next.app;
+        auth = next.auth;
+        db = next.db;
+        firebaseAppletConfig = activeFirebaseConfig;
+        return next;
+      }
+    } catch {
+      // ignore runtime discovery errors
+    }
+  }
+  return { app: appInstance, auth: authInstance, db: dbInstance };
+}
 
 export const googleProvider = new GoogleAuthProvider();
 googleProvider.setCustomParameters({

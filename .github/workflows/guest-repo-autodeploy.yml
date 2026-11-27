@@ -15,6 +15,9 @@ on:
         required: false
         default: "Dipayanhaldar/afterdark-guest-connector"
 
+permissions:
+  contents: read
+
 jobs:
   build-and-sync-guest-repo:
     name: Build Standalone Guest Chat & Sync to GitHub / Render
@@ -25,15 +28,15 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Setup Node.js 20
+      - name: Setup Node.js 24
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install & Build Standalone Guest Repository (guest-site)
         working-directory: ./guest-site
         run: |
-          npm install
+          npm install --no-audit --no-fund
           npm run build
 
       - name: Upload Standalone Guest Repo Bundle Artifact
@@ -45,6 +48,7 @@ jobs:
             !guest-site/node_modules/
 
       - name: Push guest-site/ subtree to separate GitHub repository (if GUEST_REPO_PAT is set)
+        continue-on-error: true
         env:
           GUEST_REPO_PAT: ${{ secrets.GUEST_REPO_PAT }}
           TARGET_REPO: ${{ github.event.inputs.target_guest_repo || vars.GUEST_GITHUB_REPO || 'Dipayanhaldar/afterdark-guest-connector' }}
@@ -56,10 +60,12 @@ jobs:
           fi
           git config user.name "AfterDark Auto-Sync Bot"
           git config user.email "actions@github.com"
+          git branch -D guest-repo-sync 2>/dev/null || true
           git subtree split --prefix=guest-site -b guest-repo-sync
           git push --force "https://x-access-token:${GUEST_REPO_PAT}@github.com/${TARGET_REPO}.git" guest-repo-sync:main
 
       - name: Trigger Render Auto-Deploy Hook (if RENDER_GUEST_DEPLOY_HOOK_URL is set)
+        continue-on-error: true
         env:
           RENDER_HOOK: ${{ secrets.RENDER_GUEST_DEPLOY_HOOK_URL }}
         run: |
