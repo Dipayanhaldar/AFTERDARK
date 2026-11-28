@@ -327,7 +327,7 @@ function generateWebAndStorePngIcons() {
       monetization: {
         uptodown_monetization_enabled: true,
         pricing_model: 'FREE_DOWNLOAD',
-        in_app_monetization_type: 'AFFILIATE_BRAND_DISCOVERY_AND_ZERO_FEE_UPI_INTENT',
+        in_app_monetization_type: 'AFFILIATE_BRAND_DISCOVERY_AND_P2P_UPI_INTENT',
         google_play_billing_dependency: false,
         commission_free_standalone: true,
         uptodown_promotional_campaigns_supported: true
@@ -465,7 +465,7 @@ function configureAndroidResources() {
     <uses-feature android:name="android.hardware.telephony" android:required="false" />
     <uses-feature android:name="android.hardware.location.gps" android:required="false" />
 
-    <!-- Android 11-15 (API 30-35) Package Visibility for PhonePe Indus Appstore & Zero-Fee UPI Payment Gateway -->
+    <!-- Android 11-15 (API 30-35) Package Visibility for Standard Peer-to-Peer UPI Intents Across Available UPI Apps -->
     <queries>
         <package android:name="com.phonepe.app" />
         <package android:name="com.phonepe.app.preprod" />
@@ -556,16 +556,7 @@ function configureAndroidResources() {
         <meta-data
             android:name="android.allow_multiple_resumed_activities"
             android:value="true" />
-        <meta-data
-            android:name="com.phonepe.android.sdk.isUAT"
-            android:value="false" />
-        <meta-data
-            android:name="com.phonepe.android.sdk.AppId"
-            android:value="AFTERDARK_INDUS_UPI_FREE" />
-        <meta-data
-            android:name="indus.appstore.payment.provider"
-            android:value="PHONEPE_UPI_INTENT_AND_FREE_BYPASS" />
-        <!-- Uptodown App Store Distribution, Auto-Sync & Monetization Compliance Metadata -->
+        <!-- Uptodown App Store Distribution, Auto-Sync & Compliance Metadata -->
         <meta-data
             android:name="com.uptodown.distribution.channel"
             android:value="UPTODOWN_OFFICIAL_GITHUB_AUTOSYNC" />
@@ -621,7 +612,7 @@ function configureAndroidResources() {
       monetization: {
         uptodown_monetization_enabled: true,
         pricing_model: 'FREE_DOWNLOAD',
-        in_app_monetization_type: 'AFFILIATE_BRAND_DISCOVERY_AND_ZERO_FEE_UPI_INTENT',
+        in_app_monetization_type: 'AFFILIATE_BRAND_DISCOVERY_AND_P2P_UPI_INTENT',
         google_play_billing_dependency: false,
         commission_free_standalone: true,
         uptodown_promotional_campaigns_supported: true

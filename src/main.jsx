@@ -2447,6 +2447,7 @@ function App() {
                   onShareDateInChat={handleShareCafeDateInChat}
                   userCity={userCity}
                   onChangeCity={setUserCity}
+                  partnerDisplayName={activeConnection?.peerDisplayName || ''}
                 />
 
                 {/* MAIN CHAT STREAM WITH RATE-LIMITED, STRICTLY CONTEXTUAL ONE-SIDED BRAND PROMOTIONS */}

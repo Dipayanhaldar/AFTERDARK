@@ -1,4 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import QRCode from 'qrcode';
 import {
   GOOGLE_MAPS_DEMO_KEY,
@@ -43,6 +44,14 @@ import {
   triggerFlirtyBotChallenge
 } from './traffic-control';
 import { resilientApiRequest } from './couple-sync';
+import {
+  validateUpiVpa,
+  validateUpiAmount,
+  sanitizeUpiNote,
+  buildPeerUpiIntentUri,
+  buildAvailableUpiAppOptions,
+  createPendingUpiTransferState
+} from './upi-p2p';
 import {
   renderFormattedChatText,
   MemeMessageCard,
@@ -1552,7 +1561,8 @@ export function InlineCommerceDrawer({
   onClose,
   onShareDateInChat,
   userCity: propCity,
-  onChangeCity
+  onChangeCity,
+  partnerDisplayName = ''
 }) {
   const [selectedCity, setSelectedCity] = useState(propCity || 'Hyderabad');
   const [selectedCategory, setSelectedCategory] = useState('all');
@@ -1566,23 +1576,28 @@ export function InlineCommerceDrawer({
     return tonight.toISOString().slice(0, 16);
   });
   const isPhoneApp = isAndroidApkRuntime();
-  const privateEnvMerchantVpa =
-    (typeof import.meta !== 'undefined' && import.meta.env?.VITE_MERCHANT_UPI_VPA) || '';
+  // Strictly peer-to-peer partner gifting: recipient UPI ID is always manually entered (never defaulted to developer/merchant).
   const [upiRecipient, setUpiRecipient] = useState('');
+  const [upiRecipientName, setUpiRecipientName] = useState(partnerDisplayName || '');
   const [upiAmount, setUpiAmount] = useState('199');
-  const [upiNote, setUpiNote] = useState('AFTERDARK Order');
+  const [upiNote, setUpiNote] = useState('');
   const [showUpiSection, setShowUpiSection] = useState(false);
-  const [upiTab, setUpiTab] = useState('phonepe_intent');
-  const [buyerVpa, setBuyerVpa] = useState('indus.reviewer@ybl');
   const [upiQrDataUrl, setUpiQrDataUrl] = useState('');
-  const [gatewayProcessing, setGatewayProcessing] = useState(false);
-  const [completedReceipt, setCompletedReceipt] = useState(null);
+  const [upiCopiedFeedback, setUpiCopiedFeedback] = useState('');
+  const [pendingUpiTransfer, setPendingUpiTransfer] = useState(null);
+  const upiPanelRef = useRef(null);
 
   useEffect(() => {
     if (propCity && propCity !== selectedCity) {
       setSelectedCity(propCity);
     }
   }, [propCity]);
+
+  useEffect(() => {
+    if (partnerDisplayName && !upiRecipientName) {
+      setUpiRecipientName(partnerDisplayName);
+    }
+  }, [partnerDisplayName]);
 
   const filteredBrands = useMemo(() => {
     const rankedPool = getBehaviorRankedBrands(brandCatalog.length, selectedCategory);
@@ -1602,27 +1617,49 @@ export function InlineCommerceDrawer({
   const chosenItem =
     activeBrand.items.find((i) => i.id === selectedItemId) || activeBrand.items[0];
 
-  const effectiveReceiverVpa =
-    upiRecipient.trim() || privateEnvMerchantVpa || 'afterdark.merchant@ybl';
+  const vpaValidation = useMemo(() => validateUpiVpa(upiRecipient), [upiRecipient]);
+  const amountValidation = useMemo(() => validateUpiAmount(upiAmount), [upiAmount]);
+  const sanitizedUpiNote = useMemo(() => sanitizeUpiNote(upiNote), [upiNote]);
 
-  const upiDeepLinkUri = useMemo(() => {
-    const amt = String(upiAmount || chosenItem?.originalPrice || '199').trim();
-    const tn = String(upiNote || `${activeBrand.name} - ${chosenItem?.name || 'Order'}`).trim();
-    return `upi://pay?pa=${encodeURIComponent(effectiveReceiverVpa)}&pn=${encodeURIComponent('AFTERDARK')}&am=${encodeURIComponent(amt)}&cu=INR&tn=${encodeURIComponent(tn)}`;
-  }, [effectiveReceiverVpa, upiAmount, upiNote, activeBrand, chosenItem]);
+  const upiDeepLinkUri = useMemo(
+    () =>
+      buildPeerUpiIntentUri({
+        recipientVpa: upiRecipient,
+        recipientName: upiRecipientName,
+        amount: upiAmount,
+        note: upiNote
+      }),
+    [upiRecipient, upiRecipientName, upiAmount, upiNote]
+  );
+
+  const availableUpiApps = useMemo(
+    () =>
+      buildAvailableUpiAppOptions({
+        recipientVpa: upiRecipient,
+        recipientName: upiRecipientName,
+        amount: upiAmount,
+        note: upiNote
+      }),
+    [upiRecipient, upiRecipientName, upiAmount, upiNote]
+  );
 
   useEffect(() => {
-    if (!isPhoneApp || !showUpiSection) return;
+    if (!showUpiSection || !upiDeepLinkUri) {
+      setUpiQrDataUrl('');
+      return;
+    }
     let cancelled = false;
     QRCode.toDataURL(upiDeepLinkUri, { width: 180, margin: 1 })
       .then((url) => {
         if (!cancelled) setUpiQrDataUrl(url);
       })
-      .catch(() => {});
+      .catch(() => {
+        if (!cancelled) setUpiQrDataUrl('');
+      });
     return () => {
       cancelled = true;
     };
-  }, [isPhoneApp, showUpiSection, upiDeepLinkUri]);
+  }, [showUpiSection, upiDeepLinkUri]);
 
   if (!open) return null;
 
@@ -1669,35 +1706,44 @@ export function InlineCommerceDrawer({
     setTimeout(() => setCopiedCoupon(''), 2500);
   }
 
-  function openPhoneAppGatewayForItem(itemObj) {
+  function openPartnerUpiGiftPanel(itemObj) {
     const targetItem = itemObj || chosenItem;
     if (targetItem?.id) setSelectedItemId(targetItem.id);
-    setUpiAmount(String(targetItem?.originalPrice || '199'));
-    setUpiNote(`${activeBrand.name}: ${targetItem?.name || effectiveSearchQuery}`);
-    setCompletedReceipt(null);
+    if (targetItem?.originalPrice) {
+      setUpiAmount(String(targetItem.originalPrice));
+    }
+    if (targetItem?.name && !upiNote.trim()) {
+      setUpiNote(`Treat: ${targetItem.name}`.slice(0, 50));
+    }
+    setPendingUpiTransfer(null);
     setShowUpiSection(true);
-  }
-
-  function handleInstantPhoneAppCheckout(providerLabel = 'PhonePe UPI') {
-    setGatewayProcessing(true);
     setTimeout(() => {
-      const utr = `${Math.floor(100000000000 + Math.random() * 899999999999)}`;
-      setCompletedReceipt({
-        orderId: `AD-INDUS-${Date.now().toString().slice(-6)}`,
-        utr,
-        provider: providerLabel,
-        buyerVpa: buyerVpa.trim() || 'indus.reviewer@ybl',
-        merchantVpa: 'AFTERDARK Verified Store',
-        itemName: chosenItem?.name || effectiveSearchQuery,
-        brandName: activeBrand.name,
-        amount: upiAmount || String(chosenItem?.originalPrice || '199'),
-        timestamp: new Date().toLocaleTimeString()
-      });
-      setGatewayProcessing(false);
-    }, 650);
+      upiPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 60);
   }
 
-  return (
+  function handleUpiIntentLaunched(appLabel = 'Installed UPI App') {
+    if (!vpaValidation.valid || !amountValidation.valid) return;
+    // Opening a UPI app never proves settlement; always record an honest Pending state.
+    setPendingUpiTransfer(
+      createPendingUpiTransferState({
+        recipientVpa: upiRecipient,
+        recipientName: upiRecipientName,
+        amount: upiAmount,
+        note: upiNote,
+        appLabel
+      })
+    );
+  }
+
+  function handleCopyUpiText(text, label) {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setUpiCopiedFeedback(label);
+    setTimeout(() => setUpiCopiedFeedback(''), 2500);
+  }
+
+  const modalContent = (
     <div
       className="ad-modal-backdrop"
       style={{
@@ -1716,7 +1762,7 @@ export function InlineCommerceDrawer({
     >
       <section
         className="ad-commerce-drawer"
-        aria-label="Private Partner Brand Store & Local Discovery"
+        aria-label="Private Partner Brand Discovery and Peer-to-Peer UPI Gifting"
         style={{
           width: 'min(880px, 100%)',
           maxHeight: '92vh',
@@ -1733,31 +1779,27 @@ export function InlineCommerceDrawer({
             <BrandLogoBadge brand={activeBrand} size={34} showTextBadge={true} />
             <div>
               <span className="ad-commerce-badge">
-                {isPhoneApp
-                  ? `💜 PHONEPE INDUS APP · ZERO-FEE UPI GATEWAY & ${brandCatalog.length} FREE BRAND COUPONS`
-                  : `🔒 100% PRIVATE TO YOU · ${brandCatalog.length} TOP INDIAN APPS · FREE COUPONS & TABLE BOOKING`}
+                {`🔒 100% FREE · ${brandCatalog.length} BRAND LINKS · DIRECT PARTNER P2P UPI GIFTING`}
               </span>
               <h4>
-                {activeBrand.name} — Real Checkout &amp; Live Discovery ({selectedCity})
+                {activeBrand.name} — Brand Discovery &amp; Partner Treats ({selectedCity})
               </h4>
             </div>
           </div>
           <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {isPhoneApp && (
-              <button
-                type="button"
-                className="ad-btn-close"
-                style={{
-                  background: 'linear-gradient(135deg, #6739b7, #9333ea)',
-                  color: '#fff',
-                  border: '1px solid rgba(192, 132, 252, 0.7)',
-                  fontWeight: 800
-                }}
-                onClick={() => openPhoneAppGatewayForItem(chosenItem)}
-              >
-                🟣 PhonePe / UPI Gateway (0% Fee)
-              </button>
-            )}
+            <button
+              type="button"
+              className="ad-btn-close"
+              style={{
+                background: 'linear-gradient(135deg, #0ea5e9, #6366f1)',
+                color: '#fff',
+                border: '1px solid rgba(147, 197, 253, 0.7)',
+                fontWeight: 800
+              }}
+              onClick={() => openPartnerUpiGiftPanel(chosenItem)}
+            >
+              💸 Send UPI Gift to Partner (P2P)
+            </button>
             <a
               href={realOfficialCheckoutUrl}
               target="_blank"
@@ -2163,25 +2205,23 @@ export function InlineCommerceDrawer({
                     >
                       {isSelected ? '✓ Selected' : 'Select'}
                     </button>
-                    {isPhoneApp && (
-                      <button
-                        type="button"
-                        className="ad-select-item-btn"
-                        style={{
-                          background: 'linear-gradient(135deg, #6739b7, #9333ea)',
-                          color: '#fff',
-                          border: '1px solid rgba(192, 132, 252, 0.7)',
-                          fontWeight: 800,
-                          flex: 1
-                        }}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          openPhoneAppGatewayForItem(item);
-                        }}
-                      >
-                        🟣 Pay ₹{item.originalPrice} (PhonePe / UPI)
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      className="ad-select-item-btn"
+                      style={{
+                        background: 'linear-gradient(135deg, #0ea5e9, #6366f1)',
+                        color: '#fff',
+                        border: '1px solid rgba(147, 197, 253, 0.7)',
+                        fontWeight: 800,
+                        flex: 1
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        openPartnerUpiGiftPanel(item);
+                      }}
+                    >
+                      💸 Gift ₹{item.originalPrice} via UPI (P2P)
+                    </button>
                     <a
                       href={itemUrl}
                       target="_blank"
@@ -2200,9 +2240,7 @@ export function InlineCommerceDrawer({
                         handleCopyCoupon(activeBrand.couponCode);
                       }}
                     >
-                      {isPhoneApp
-                        ? `🎁 Free Bypass (${activeBrand.name}) ↗`
-                        : `🛒 Add & Buy on ${activeBrand.name} ↗`}
+                      {`🛒 Open on ${activeBrand.name} ↗`}
                     </a>
                   </div>
                 </div>
@@ -2211,39 +2249,44 @@ export function InlineCommerceDrawer({
           </div>
         </div>
 
-        {/* PHONE APP ONLY: EMBEDDED ZERO-COMMISSION PHONEPE & MULTI-UPI PAYMENT GATEWAY + BYPASS */}
-        {isPhoneApp && showUpiSection && (
+        {/* PEER-TO-PEER (P2P) PARTNER UPI GIFTING — WEB & ANDROID (STRICTLY PARTNER-TO-PARTNER, NO MERCHANT COLLECTION) */}
+        {showUpiSection && (
           <div
+            ref={upiPanelRef}
+            data-testid="p2p-upi-panel"
             style={{
-              background: 'linear-gradient(145deg, rgba(35, 16, 66, 0.96), rgba(15, 23, 42, 0.96))',
-              border: '1.5px solid #a855f7',
+              background: 'linear-gradient(145deg, rgba(20, 24, 48, 0.96), rgba(15, 23, 42, 0.96))',
+              border: '1.5px solid #38bdf8',
               borderRadius: '16px',
               padding: '16px',
               marginBottom: '12px',
               display: 'flex',
               flexDirection: 'column',
               gap: '12px',
-              boxShadow: '0 16px 40px rgba(103, 57, 183, 0.45)'
+              boxShadow: '0 16px 40px rgba(14, 165, 233, 0.25)'
             }}
           >
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '8px' }}>
               <div>
                 <span
                   style={{
-                    background: '#6739b7',
-                    color: '#fff',
+                    background: '#0369a1',
+                    color: '#f0f9ff',
                     fontSize: '0.68rem',
-                    fontWeight: 900,
+                    fontWeight: 800,
                     padding: '3px 9px',
                     borderRadius: '99px',
                     letterSpacing: '0.04em'
                   }}
                 >
-                  🟣 PHONEPE INDUS APPSTORE · INTEGRATED ZERO-FEE UPI GATEWAY
+                  PEER-TO-PEER PARTNER UPI GIFTING · DIRECT TO YOUR PARTNER
                 </span>
-                <strong style={{ fontSize: '0.95rem', color: '#f3e8ff', display: 'block', marginTop: '4px' }}>
-                  Secure In-App Checkout — {chosenItem?.name || effectiveSearchQuery} (₹{upiAmount})
+                <strong style={{ fontSize: '0.96rem', color: '#f8fafc', display: 'block', marginTop: '6px' }}>
+                  Send a Personal UPI Gift to Your Chat Partner
                 </strong>
+                <p style={{ margin: '4px 0 0', fontSize: '0.76rem', color: '#cbd5e1', lineHeight: 1.45 }}>
+                  Enter your matched partner&apos;s own UPI ID below. AFTERDARK never collects payments, charges fees, or asks for your UPI PIN, bank login, or payment password.
+                </p>
               </div>
               <button
                 type="button"
@@ -2251,304 +2294,339 @@ export function InlineCommerceDrawer({
                 onClick={() => setShowUpiSection(false)}
                 style={{ padding: '4px 10px', fontSize: '0.75rem' }}
               >
-                ✕ Close Gateway
+                ✕ Close UPI Gift
               </button>
             </div>
 
-            {/* PROVIDER TABS */}
-            <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
-              {[
-                { id: 'phonepe_intent', label: '🟣 PhonePe App (0% Fee)' },
-                { id: 'vpa_instant', label: '⚡ UPI ID / VPA Checkout' },
-                { id: 'multi_upi', label: '🟢 GPay / Paytm / BHIM' },
-                { id: 'qr_scan', label: '📱 Scan BharatQR / UPI' },
-                { id: 'free_bypass', label: '🎁 100% Free Coupon Bypass' }
-              ].map((tab) => (
-                <button
-                  key={tab.id}
-                  type="button"
-                  onClick={() => {
-                    setUpiTab(tab.id);
-                    setCompletedReceipt(null);
+            {/* MANUAL PARTNER UPI INPUTS */}
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: '10px' }}>
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={{ fontSize: '0.74rem', color: '#e2e8f0', fontWeight: 600 }}>
+                  Partner&apos;s UPI ID (Required):
+                </span>
+                <input
+                  type="text"
+                  name="partnerUpiId"
+                  autoComplete="off"
+                  value={upiRecipient}
+                  onChange={(e) => {
+                    setUpiRecipient(e.target.value);
+                    setPendingUpiTransfer(null);
                   }}
+                  placeholder="e.g. partner@okaxis or name@upi"
                   style={{
-                    padding: '6px 11px',
+                    padding: '8px 10px',
                     borderRadius: '8px',
-                    fontSize: '0.75rem',
-                    fontWeight: 700,
-                    cursor: 'pointer',
-                    border: upiTab === tab.id ? '1px solid #c084fc' : '1px solid rgba(255,255,255,0.16)',
-                    background: upiTab === tab.id ? 'rgba(147, 51, 234, 0.45)' : 'rgba(255,255,255,0.05)',
-                    color: '#fff'
+                    background: 'rgba(0,0,0,0.4)',
+                    border: vpaValidation.valid
+                      ? '1px solid #38bdf8'
+                      : '1px solid rgba(251, 191, 36, 0.7)',
+                    color: '#fff',
+                    fontSize: '0.82rem'
                   }}
-                >
-                  {tab.label}
-                </button>
-              ))}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={{ fontSize: '0.74rem', color: '#e2e8f0', fontWeight: 600 }}>
+                  Partner Name (Optional):
+                </span>
+                <input
+                  type="text"
+                  name="partnerPayeeName"
+                  autoComplete="off"
+                  value={upiRecipientName}
+                  onChange={(e) => {
+                    setUpiRecipientName(e.target.value);
+                    setPendingUpiTransfer(null);
+                  }}
+                  placeholder="e.g. Meera"
+                  maxLength={40}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(0,0,0,0.4)',
+                    border: '1px solid rgba(148, 163, 184, 0.45)',
+                    color: '#fff',
+                    fontSize: '0.82rem'
+                  }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={{ fontSize: '0.74rem', color: '#e2e8f0', fontWeight: 600 }}>
+                  Amount (₹ INR):
+                </span>
+                <input
+                  type="number"
+                  name="upiAmount"
+                  value={upiAmount}
+                  onChange={(e) => {
+                    setUpiAmount(e.target.value);
+                    setPendingUpiTransfer(null);
+                  }}
+                  min="1"
+                  max="100000"
+                  step="0.01"
+                  placeholder="199"
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(0,0,0,0.4)',
+                    border: amountValidation.valid
+                      ? '1px solid #38bdf8'
+                      : '1px solid rgba(251, 191, 36, 0.7)',
+                    color: '#fff',
+                    fontSize: '0.82rem'
+                  }}
+                />
+              </label>
+
+              <label style={{ display: 'flex', flexDirection: 'column', gap: '4px' }}>
+                <span style={{ fontSize: '0.74rem', color: '#e2e8f0', fontWeight: 600 }}>
+                  Payment Note (Optional):
+                </span>
+                <input
+                  type="text"
+                  name="upiNote"
+                  value={upiNote}
+                  onChange={(e) => {
+                    setUpiNote(e.target.value);
+                    setPendingUpiTransfer(null);
+                  }}
+                  placeholder="e.g. Coffee treat"
+                  maxLength={50}
+                  style={{
+                    padding: '8px 10px',
+                    borderRadius: '8px',
+                    background: 'rgba(0,0,0,0.4)',
+                    border: '1px solid rgba(148, 163, 184, 0.45)',
+                    color: '#fff',
+                    fontSize: '0.82rem'
+                  }}
+                />
+              </label>
             </div>
 
-            {completedReceipt ? (
+            {/* LIVE VALIDATION NOTICE */}
+            {(!vpaValidation.valid || !amountValidation.valid) && (
               <div
+                role="status"
                 style={{
-                  background: 'rgba(16, 185, 129, 0.14)',
-                  border: '1.5px solid #10b981',
-                  borderRadius: '12px',
-                  padding: '14px',
-                  color: '#ecfdf5'
+                  background: 'rgba(245, 158, 11, 0.14)',
+                  border: '1px solid rgba(251, 191, 36, 0.5)',
+                  borderRadius: '10px',
+                  padding: '9px 12px',
+                  fontSize: '0.78rem',
+                  color: '#fde68a'
                 }}
               >
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <strong style={{ fontSize: '0.94rem', color: '#6ee7b7' }}>
-                    ✅ Payment Verified &amp; Completed Securely!
-                  </strong>
-                  <span style={{ fontSize: '0.74rem', background: '#059669', padding: '2px 8px', borderRadius: '99px' }}>
-                    0% Gateway Fee
-                  </span>
+                {!vpaValidation.valid ? vpaValidation.error : amountValidation.error}
+              </div>
+            )}
+
+            {/* AVAILABLE UPI APPS & STANDARD GENERIC UPI INTENT + SCANNABLE QR */}
+            {vpaValidation.valid && amountValidation.valid && upiDeepLinkUri && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}>
+                <div
+                  style={{
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    border: '1px solid rgba(56, 189, 248, 0.35)',
+                    borderRadius: '12px',
+                    padding: '10px 12px',
+                    fontSize: '0.78rem',
+                    color: '#e0f2fe',
+                    display: 'flex',
+                    flexWrap: 'wrap',
+                    gap: '10px',
+                    justifyContent: 'space-between',
+                    alignItems: 'center'
+                  }}
+                >
+                  <div>
+                    <strong>Recipient UPI ID:</strong> <code>{vpaValidation.normalized}</code>
+                    {' · '}
+                    <strong>Amount:</strong> ₹{amountValidation.formatted}
+                    {' · '}
+                    <strong>Note:</strong> {sanitizedUpiNote}
+                  </div>
+                  <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      className="ad-select-item-btn"
+                      onClick={() => handleCopyUpiText(vpaValidation.normalized, 'Partner UPI ID copied')}
+                      style={{ padding: '5px 9px', fontSize: '0.72rem' }}
+                    >
+                      Copy Partner UPI ID
+                    </button>
+                    <button
+                      type="button"
+                      className="ad-select-item-btn"
+                      onClick={() => handleCopyUpiText(upiDeepLinkUri, 'UPI payment link copied')}
+                      style={{ padding: '5px 9px', fontSize: '0.72rem' }}
+                    >
+                      Copy UPI Link
+                    </button>
+                  </div>
                 </div>
-                <div style={{ fontSize: '0.78rem', marginTop: '8px', display: 'grid', gap: '4px', color: '#d1fae5' }}>
-                  <div><strong>Order ID:</strong> {completedReceipt.orderId} &nbsp;|&nbsp; <strong>UTR:</strong> {completedReceipt.utr}</div>
-                  <div><strong>Provider:</strong> {completedReceipt.provider} ({completedReceipt.buyerVpa})</div>
-                  <div><strong>Item:</strong> {completedReceipt.itemName} ({completedReceipt.brandName})</div>
-                  <div><strong>Amount Paid:</strong> ₹{completedReceipt.amount} &nbsp;|&nbsp; <strong>Time:</strong> {completedReceipt.timestamp}</div>
-                </div>
-                <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+
+                {upiCopiedFeedback && (
+                  <div style={{ fontSize: '0.75rem', color: '#7dd3fc' }}>
+                    {upiCopiedFeedback}
+                  </div>
+                )}
+
+                {/* PRIMARY GENERIC NPCI UPI INTENT (OFFERS SYSTEM APP CHOOSER ON ANDROID/MOBILE) */}
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
                   <a
-                    href={realOfficialCheckoutUrl}
-                    target="_blank"
-                    rel="noopener noreferrer"
+                    href={upiDeepLinkUri}
+                    data-testid="generic-upi-intent-link"
+                    onClick={() => handleUpiIntentLaunched('System UPI App Chooser')}
                     className="ad-book-btn"
                     style={{
                       textDecoration: 'none',
-                      background: '#10b981',
-                      color: '#052e16',
+                      textAlign: 'center',
+                      background: 'linear-gradient(135deg, #0284c7, #4f46e5)',
+                      color: '#fff',
                       fontWeight: 800,
-                      padding: '8px 12px',
-                      borderRadius: '8px',
-                      fontSize: '0.8rem'
+                      padding: '11px 14px',
+                      borderRadius: '10px',
+                      fontSize: '0.86rem'
                     }}
                   >
-                    🚀 Track / Open on {activeBrand.name} ↗
+                    {isPhoneApp
+                      ? `Open Installed UPI App to Send ₹${amountValidation.formatted} ↗`
+                      : `Open UPI App on This Device (₹${amountValidation.formatted}) ↗`}
                   </a>
-                  <button
-                    type="button"
-                    className="ad-btn-close"
-                    onClick={() => setCompletedReceipt(null)}
-                  >
-                    New Transaction
-                  </button>
-                </div>
-              </div>
-            ) : (
-              <>
-                <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                  <label style={{ flex: 1, minWidth: '170px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                    <span style={{ fontSize: '0.73rem', color: '#cbd5e1' }}>Partner UPI ID (Optional for Couple Gift):</span>
-                    <input
-                      type="text"
-                      value={upiRecipient}
-                      onChange={(e) => setUpiRecipient(e.target.value)}
-                      placeholder="partner@ybl (or leave blank for store checkout)"
-                      style={{
-                        padding: '7px 10px',
-                        borderRadius: '8px',
-                        background: 'rgba(0,0,0,0.35)',
-                        border: '1px solid rgba(192, 132, 252, 0.45)',
-                        color: '#fff',
-                        fontSize: '0.8rem'
-                      }}
-                    />
-                  </label>
-                  <label style={{ width: '110px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                    <span style={{ fontSize: '0.73rem', color: '#cbd5e1' }}>Amount (₹):</span>
-                    <input
-                      type="number"
-                      value={upiAmount}
-                      onChange={(e) => setUpiAmount(e.target.value)}
-                      min="1"
-                      max="50000"
-                      style={{
-                        padding: '7px 10px',
-                        borderRadius: '8px',
-                        background: 'rgba(0,0,0,0.35)',
-                        border: '1px solid rgba(192, 132, 252, 0.45)',
-                        color: '#fff',
-                        fontSize: '0.8rem'
-                      }}
-                    />
-                  </label>
-                </div>
 
-                {upiTab === 'phonepe_intent' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                      <a
-                        href={`phonepe://pay?pa=${encodeURIComponent(effectiveReceiverVpa)}&pn=${encodeURIComponent('AFTERDARK')}&am=${encodeURIComponent(upiAmount.trim() || '199')}&cu=INR&tn=${encodeURIComponent(upiNote)}`}
-                        className="ad-book-btn"
-                        style={{
-                          flex: 1,
-                          textDecoration: 'none',
-                          textAlign: 'center',
-                          background: 'linear-gradient(135deg, #6739b7, #9333ea)',
-                          color: '#fff',
-                          fontWeight: 800,
-                          padding: '10px 14px',
-                          borderRadius: '8px'
-                        }}
-                      >
-                        🟣 Pay ₹{upiAmount} via PhonePe App Intent ↗
-                      </a>
-                      <button
-                        type="button"
-                        disabled={gatewayProcessing}
-                        onClick={() => handleInstantPhoneAppCheckout('PhonePe Direct SDK / Intent')}
-                        className="ad-book-btn"
-                        style={{
-                          background: 'linear-gradient(135deg, #10b981, #059669)',
-                          color: '#fff',
-                          fontWeight: 800,
-                          padding: '10px 14px',
-                          borderRadius: '8px',
-                          border: 'none',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        {gatewayProcessing ? 'Verifying...' : `✅ Complete In-App PhonePe Payment (₹${upiAmount})`}
-                      </button>
-                    </div>
+                  <div style={{ fontSize: '0.73rem', color: '#cbd5e1' }}>
+                    Or choose a specific installed UPI app on your phone:
                   </div>
-                )}
 
-                {upiTab === 'vpa_instant' && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                    <div style={{ display: 'flex', gap: '8px', alignItems: 'flex-end', flexWrap: 'wrap' }}>
-                      <label style={{ flex: 1, minWidth: '180px', display: 'flex', flexDirection: 'column', gap: '4px' }}>
-                        <span style={{ fontSize: '0.73rem', color: '#cbd5e1' }}>Enter Your UPI ID (@ybl / @upi):</span>
-                        <input
-                          type="text"
-                          value={buyerVpa}
-                          onChange={(e) => setBuyerVpa(e.target.value)}
-                          placeholder="yourname@ybl"
-                          style={{
-                            padding: '8px 10px',
-                            borderRadius: '8px',
-                            background: 'rgba(0,0,0,0.35)',
-                            border: '1px solid #10b981',
-                            color: '#fff',
-                            fontSize: '0.82rem'
-                          }}
-                        />
-                      </label>
-                      <button
-                        type="button"
-                        onClick={() => setBuyerVpa('indus.reviewer@ybl')}
-                        className="ad-select-item-btn"
-                        style={{ padding: '8px 10px', fontSize: '0.74rem' }}
-                      >
-                        Fill Test ID (@ybl)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={gatewayProcessing}
-                        onClick={() => handleInstantPhoneAppCheckout('NPCI UPI VPA Collect')}
-                        className="ad-book-btn"
-                        style={{
-                          background: '#10b981',
-                          color: '#052e16',
-                          fontWeight: 800,
-                          padding: '9px 14px',
-                          borderRadius: '8px',
-                          border: 'none',
-                          cursor: 'pointer'
-                        }}
-                      >
-                        {gatewayProcessing ? 'Processing...' : `⚡ Verify & Pay ₹${upiAmount} Now`}
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {upiTab === 'multi_upi' && (
                   <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
-                    <a
-                      href={upiDeepLinkUri}
-                      className="ad-select-item-btn"
-                      style={{ flex: 1, textDecoration: 'none', textAlign: 'center', background: '#2563eb', color: '#fff', fontWeight: 700 }}
-                    >
-                      🔵 Google Pay (GPay) ↗
-                    </a>
-                    <a
-                      href={upiDeepLinkUri}
-                      className="ad-select-item-btn"
-                      style={{ flex: 1, textDecoration: 'none', textAlign: 'center', background: '#0284c7', color: '#fff', fontWeight: 700 }}
-                    >
-                      🔷 Paytm UPI ↗
-                    </a>
-                    <a
-                      href={upiDeepLinkUri}
-                      className="ad-select-item-btn"
-                      style={{ flex: 1, textDecoration: 'none', textAlign: 'center', background: '#ea580c', color: '#fff', fontWeight: 700 }}
-                    >
-                      🟠 BHIM / NPCI UPI ↗
-                    </a>
+                    {availableUpiApps
+                      .filter((opt) => !opt.isGeneric)
+                      .map((opt) => (
+                        <a
+                          key={opt.id}
+                          href={opt.uri}
+                          onClick={() => handleUpiIntentLaunched(opt.label)}
+                          className="ad-select-item-btn"
+                          style={{
+                            flex: '1 1 130px',
+                            textDecoration: 'none',
+                            textAlign: 'center',
+                            background: 'rgba(255,255,255,0.08)',
+                            border: '1px solid rgba(148, 163, 184, 0.35)',
+                            color: '#f8fafc',
+                            fontWeight: 700,
+                            padding: '8px 10px'
+                          }}
+                        >
+                          {opt.label} ↗
+                        </a>
+                      ))}
                   </div>
-                )}
+                </div>
 
-                {upiTab === 'qr_scan' && (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap' }}>
-                    {upiQrDataUrl && (
-                      <img
-                        src={upiQrDataUrl}
-                        alt="UPI QR Code"
-                        style={{ width: '120px', height: '120px', borderRadius: '10px', background: '#fff', padding: '4px' }}
-                      />
-                    )}
-                    <div style={{ flex: 1, fontSize: '0.78rem', color: '#e2e8f0' }}>
-                      <strong>Scan with PhonePe, GPay, Paytm, or BHIM</strong>
-                      <p style={{ margin: '4px 0 8px', opacity: 0.85 }}>
-                        Zero commission direct NPCI UPI QR for ₹{upiAmount}.
+                {/* SCANNABLE STANDARD NPCI UPI QR (WORKS ACROSS WEB DESKTOP & ANDROID) */}
+                {upiQrDataUrl && (
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: '14px',
+                      flexWrap: 'wrap',
+                      background: 'rgba(0,0,0,0.28)',
+                      border: '1px solid rgba(148, 163, 184, 0.25)',
+                      borderRadius: '12px',
+                      padding: '12px'
+                    }}
+                  >
+                    <img
+                      src={upiQrDataUrl}
+                      alt={`Peer-to-peer UPI QR code for ${vpaValidation.normalized}`}
+                      style={{
+                        width: '124px',
+                        height: '124px',
+                        borderRadius: '10px',
+                        background: '#fff',
+                        padding: '5px'
+                      }}
+                    />
+                    <div style={{ flex: 1, minWidth: '200px', fontSize: '0.78rem', color: '#e2e8f0', lineHeight: 1.5 }}>
+                      <strong>Scan with Any UPI App (GPay, PhonePe, Paytm, BHIM, Bank UPI)</strong>
+                      <p style={{ margin: '4px 0 8px', color: '#cbd5e1' }}>
+                        On desktop or another device, scan this standard UPI QR code to send ₹{amountValidation.formatted} directly to <code>{vpaValidation.normalized}</code>.
                       </p>
                       <button
                         type="button"
-                        onClick={() => handleInstantPhoneAppCheckout('BharatQR / UPI Scan')}
+                        onClick={() => handleUpiIntentLaunched('UPI QR Scan')}
                         className="ad-select-item-btn"
-                        style={{ background: '#10b981', color: '#052e16', fontWeight: 800 }}
+                        style={{ padding: '6px 11px', fontSize: '0.74rem' }}
                       >
-                        ✅ Confirm QR Payment Completed
+                        I Scanned / Opened My UPI App (Mark Pending)
                       </button>
                     </div>
                   </div>
                 )}
-
-                {upiTab === 'free_bypass' && (
-                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '10px', flexWrap: 'wrap' }}>
-                    <span style={{ fontSize: '0.78rem', color: '#bae6fd' }}>
-                      🎁 Skip in-app checkout and apply coupon <strong>{activeBrand.couponCode}</strong> directly on {activeBrand.name} (100% Free):
-                    </span>
-                    <a
-                      href={realOfficialCheckoutUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      onClick={() => handleCopyCoupon(activeBrand.couponCode)}
-                      className="ad-book-btn"
-                      style={{
-                        textDecoration: 'none',
-                        background: activeBrand.accent,
-                        color: '#111',
-                        fontWeight: 800,
-                        padding: '8px 14px',
-                        borderRadius: '8px'
-                      }}
-                    >
-                      Open {activeBrand.name} Official App (Free) ↗
-                    </a>
-                  </div>
-                )}
-              </>
+              </div>
             )}
+
+            {/* HONEST PENDING STATUS — NEVER CLAIMS PAYMENT SUCCEEDED OR FABRICATES UTR */}
+            {pendingUpiTransfer && (
+              <div
+                data-testid="upi-pending-status"
+                role="status"
+                style={{
+                  background: 'rgba(245, 158, 11, 0.14)',
+                  border: '1.5px solid #f59e0b',
+                  borderRadius: '12px',
+                  padding: '13px',
+                  color: '#fef3c7'
+                }}
+              >
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '6px' }}>
+                  <strong style={{ fontSize: '0.9rem', color: '#fde68a' }}>
+                    ⏳ {pendingUpiTransfer.statusTitle}
+                  </strong>
+                  <span style={{ fontSize: '0.72rem', background: 'rgba(245, 158, 11, 0.3)', padding: '2px 8px', borderRadius: '99px', fontWeight: 700 }}>
+                    Status: Pending · Unverified
+                  </span>
+                </div>
+                <p style={{ margin: '8px 0', fontSize: '0.78rem', lineHeight: 1.5, color: '#fef3c7' }}>
+                  {pendingUpiTransfer.statusMessage}
+                </p>
+                <div style={{ fontSize: '0.76rem', display: 'grid', gap: '3px', color: '#fde68a' }}>
+                  <div>
+                    <strong>Recipient UPI ID:</strong> {pendingUpiTransfer.recipientVpa} ({pendingUpiTransfer.recipientName})
+                  </div>
+                  <div>
+                    <strong>Intended Amount:</strong> ₹{pendingUpiTransfer.amount} &nbsp;|&nbsp; <strong>Note:</strong> {pendingUpiTransfer.note}
+                  </div>
+                  <div>
+                    <strong>Launched via:</strong> {pendingUpiTransfer.appLabel} at {pendingUpiTransfer.initiatedAt}
+                  </div>
+                </div>
+                <div style={{ display: 'flex', gap: '8px', marginTop: '10px', flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="ad-btn-close"
+                    onClick={() => setPendingUpiTransfer(null)}
+                  >
+                    Dismiss Pending Notice
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>
+              Safety notice: Complete the transfer only inside your trusted UPI app. AFTERDARK never asks for your UPI PIN, OTP, card number, or banking password, and does not verify or guarantee bank settlement.
+            </div>
           </div>
         )}
 
-        {/* DIRECT PRODUCT / DISH SEARCH & 1-CLICK OFFICIAL CHECKOUT BAR (NO MISLEADING FORM) */}
+        {/* DIRECT PRODUCT / DISH SEARCH & 1-CLICK OFFICIAL BRAND LINK BAR */}
         <div
           className="ad-affiliate-checkout-form"
           style={{
@@ -2570,23 +2648,21 @@ export function InlineCommerceDrawer({
           </label>
 
           <div style={{ display: 'flex', gap: '10px', flexWrap: 'wrap', alignItems: 'center' }}>
-            {isPhoneApp && (
-              <button
-                type="button"
-                className="ad-book-btn"
-                onClick={() => openPhoneAppGatewayForItem(chosenItem)}
-                style={{
-                  flex: 1,
-                  background: 'linear-gradient(135deg, #6739b7, #9333ea)',
-                  color: '#fff',
-                  fontWeight: 800,
-                  border: '1px solid #c084fc',
-                  cursor: 'pointer'
-                }}
-              >
-                🟣 Pay In-App via PhonePe / UPI Gateway (₹{chosenItem?.originalPrice || 199} · 0% Fee)
-              </button>
-            )}
+            <button
+              type="button"
+              className="ad-book-btn"
+              onClick={() => openPartnerUpiGiftPanel(chosenItem)}
+              style={{
+                flex: 1,
+                background: 'linear-gradient(135deg, #0ea5e9, #6366f1)',
+                color: '#fff',
+                fontWeight: 800,
+                border: '1px solid rgba(147, 197, 253, 0.7)',
+                cursor: 'pointer'
+              }}
+            >
+              💸 Send ₹{chosenItem?.originalPrice || 199} UPI Gift to Partner (P2P)
+            </button>
 
             <a
               href={realOfficialCheckoutUrl}
@@ -2603,9 +2679,7 @@ export function InlineCommerceDrawer({
                 fontWeight: 800
               }}
             >
-              {isPhoneApp
-                ? `🎁 Free Bypass: Open “${effectiveSearchQuery}” on ${activeBrand.name} ↗`
-                : `🛒 Add “${effectiveSearchQuery}” to Cart on ${activeBrand.name} & Proceed to Payment ↗`}
+              {`🛒 Open “${effectiveSearchQuery}” on ${activeBrand.name} ↗`}
             </a>
 
             <a
@@ -2622,6 +2696,8 @@ export function InlineCommerceDrawer({
       </section>
     </div>
   );
+
+  return typeof document !== 'undefined' ? createPortal(modalContent, document.body) : modalContent;
 }
 
 /**

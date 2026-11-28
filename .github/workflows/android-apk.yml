@@ -4,8 +4,6 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    tags:
-      - "v*"
     # Trigger APK build & Uptodown auto-release whenever app code, version manifest, icons, or wrapper config change
     paths:
       - "package.json"

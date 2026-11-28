@@ -1863,6 +1863,7 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
                 onShareDateInChat={handleShareCafeDateInChat}
                 userCity={userCity}
                 onChangeCity={setUserCity}
+                partnerDisplayName={connection?.creatorDisplayName || ''}
               />
 
               {/* PRIVATE CHAT MESSAGES + RATE-LIMITED, STRICTLY CONTEXTUAL ONE-SIDED BRAND PROMOTIONS */}

@@ -23,10 +23,10 @@
   "monetization": {
     "uptodown_monetization_enabled": true,
     "pricing_model": "FREE_DOWNLOAD",
-    "in_app_monetization_type": "AFFILIATE_BRAND_DISCOVERY_AND_ZERO_FEE_UPI_INTENT",
+    "in_app_monetization_type": "AFFILIATE_BRAND_DISCOVERY_AND_P2P_UPI_INTENT",
     "google_play_billing_dependency": false,
     "commission_free_standalone": true,
     "uptodown_promotional_campaigns_supported": true
   },
-  "updated_at": "2026-11-27T11:05:39.922Z"
+  "updated_at": "2026-11-28T12:33:54.534Z"
 }
