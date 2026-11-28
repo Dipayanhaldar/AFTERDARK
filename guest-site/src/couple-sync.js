@@ -196,7 +196,7 @@ export function getPublicOrigin() {
     return configuredOrigin || STABLE_PUBLIC_ORIGIN;
   }
   const rawOrigin = window.location.origin;
-  // AI Studio development containers are private; rewrite to the public shared container origin
+  // Rewrite private development preview origins to their shared preview origin
   if (rawOrigin.includes('://ais-dev-')) {
     return rawOrigin.replace('://ais-dev-', '://ais-pre-');
   }

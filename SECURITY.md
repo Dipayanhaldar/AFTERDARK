@@ -2,20 +2,22 @@
 
 ## Supported Versions
 
-Use this section to tell people about which versions of your project are
-currently being supported with security updates.
+Security fixes are maintained on the latest `main` release of AFTERDARK (`2.0.2.x`).
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 5.1.x   | :white_check_mark: |
-| 5.0.x   | :x:                |
-| 4.0.x   | :white_check_mark: |
-| < 4.0   | :x:                |
+| Version | Supported |
+| ------- | --------- |
+| 2.0.2.x | Yes |
+| < 2.0.2 | No |
 
 ## Reporting a Vulnerability
 
-Use this section to tell people how to report a vulnerability.
+Please do not open public GitHub issues for security vulnerabilities.
 
-Tell them where to go, how often they can expect to get an update on a
-reported vulnerability, what to expect if the vulnerability is accepted or
-declined, etc.
+To report a security issue privately, use **GitHub Security Advisories** on this repository (`Security` -> `Advisories` -> `Report a vulnerability`).
+
+Please include:
+- A clear description of the vulnerability and affected endpoint or feature
+- Minimal reproduction steps
+- Any suggested remediation
+
+Reports are reviewed promptly and acknowledged privately.

@@ -1,125 +1,97 @@
-# AFTERDARK Production Publishing, Keystore, Uptodown Auto-Sync & Store Review Guide
+# AFTERDARK Production Publishing, Keystore & Store Review Guide
 
 This document contains step-by-step instructions for:
-1. **Publishing to Uptodown Android App Store (`developers.uptodown.com`)** with **100% Hands-Free GitHub Auto-Update Sync** and **Uptodown Monetization Rules**.
-2. **Resolving the PhonePe Indus Appstore "Payment Gateway Not Integrated" On-Hold & Signature Mismatch status** (for free, zero commission).
-3. **Managing your persistent Android Signing Keystore (`afterdark-upload.jks`)** and GitHub Secrets.
+1. **Managing your private Android Signing Keystore** securely in GitHub Actions Secrets (never committing or publishing `.jks` files or passwords).
+2. **Publishing to Uptodown Android App Store (`developers.uptodown.com`)** with GitHub Release auto-update sync.
+3. **Publishing to PhonePe Indus Appstore** with matching signed AAB/APK builds and accurate peer-to-peer UPI partner gifting disclosures.
 4. **Publishing to Microsoft Store** (Windows 10/11 PWA via PWABuilder).
-5. **Testing Credentials & Reviewer Access Details**.
 
 ---
 
-## 1. Uptodown Android App Store: Step-by-Step Upload, GitHub Auto-Sync & Monetization
+## 1. Private Android Signing Keystore Setup (Mandatory Security Practice)
 
-Uptodown is one of the world's largest global Android app stores (130M+ monthly users, zero registration fee, and automatic GitHub Release tracking).
+Never commit `.jks`, `.keystore`, or password files to Git, and never upload a private `.jks` file to GitHub Releases or build artifacts.
 
-### 1.1 Which Exact APK to Upload to Uptodown
-From your GitHub Release (`https://github.com/Dipayanhaldar/AFTERDARK/releases/latest`) or GitHub Actions artifact (`afterdark-android-apk`), always choose:
-- **Primary File to Upload:** **`AFTERDARK-uptodown-universal.apk`** *(or `com.afterdark.universe.apk` — both are identical, universal all-ABI APKs signed with `afterdark-upload.jks`)*.
-- **Why this file?**
-  - Package Name: `com.afterdark.universe`
-  - Universal Architecture: Works on **all** Android devices (`arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`) without split-APK issues.
-  - Zero Google Play Services Dependency: Runs standalone on Huawei, Xiaomi, Samsung, OnePlus, custom ROMs, and any global Android phone.
-  - Signed with V1 + V2 + V3 RSA-2048 (`afterdark-upload.jks`).
+### 1.1 Generate a Dedicated Production Upload Keystore Offline
+Run on your trusted local machine (outside the repository directory):
+
+```bash
+keytool -genkeypair -v \
+  -keystore afterdark-upload.jks \
+  -storetype JKS \
+  -alias afterdark_upload \
+  -keyalg RSA \
+  -keysize 2048 \
+  -validity 10950
+```
+
+Choose a strong random password and store the `.jks` file and password in an encrypted password manager / offline backup.
+
+### 1.2 Add Signing Secrets to GitHub Actions
+Encode the keystore to Base64 locally (without committing the output):
+
+```bash
+base64 -w 0 afterdark-upload.jks
+```
+
+In your GitHub repository → **Settings** → **Secrets and variables** → **Actions**, configure these 4 repository secrets:
+- `ANDROID_KEYSTORE_BASE64`: Base64 string of `afterdark-upload.jks`
+- `ANDROID_KEYSTORE_PASSWORD`: Your private keystore password
+- `ANDROID_KEY_ALIAS`: Your key alias (for example `afterdark_upload`)
+- `ANDROID_KEY_PASSWORD`: Your private key password
+
+Once these 4 secrets are configured, `.github/workflows/android-apk.yml` automatically signs all release APKs and AABs using your private keystore and publishes only the signed binaries, store graphics, and public `SIGNING_FINGERPRINTS.txt` / `SHA256SUMS.txt` files to GitHub Releases.
 
 ---
 
-### 1.2 Step-by-Step: How to Register & Upload on Uptodown Developers Console
-1. Go to **[https://developers.uptodown.com](https://developers.uptodown.com)** and create your **Free Developer Account** (or sign in).
-2. In the left sidebar, click **"My Apps"** → **"Add New App"** (or **"Publish App"**).
-3. Select Platform: **`Android`**.
-4. Upload **`AFTERDARK-uptodown-universal.apk`** (for the initial one-time registration so Uptodown reads `com.afterdark.universe` and your `afterdark-upload.jks` signature fingerprint).
+## 2. Uptodown Android App Store: Upload & GitHub Release Auto-Sync
 
----
+### 2.1 Which Exact APK to Upload to Uptodown
+From your signed GitHub Release (`https://github.com/Dipayanhaldar/AFTERDARK/releases/latest`), upload:
+- **Primary File:** **`AFTERDARK-uptodown-universal.apk`** (`com.afterdark.universe`)
+  - Universal Architecture: `arm64-v8a`, `armeabi-v7a`, `x86_64`, `x86`
+  - Zero Google Play Services dependency
+  - Signed with V1 + V2 RSA-2048 via your private GitHub Actions secret keystore
 
-### 1.3 Exact Fields: What to Enter vs. What NOT to Enter on Uptodown
-
-#### ✅ WHAT TO ENTER (Copy & Paste Exactly)
-| Field on Uptodown Console | Exact Value to Enter |
+### 2.2 Uptodown Console Fields
+| Field on Uptodown Console | Value |
 | :--- | :--- |
 | **App Name / Title** | `AFTERDARK` |
-| **Package Name** | `com.afterdark.universe` *(auto-detected from APK)* |
-| **Category** | `Social` → `Communication` *(or `Dating / Lifestyle`)* |
+| **Package Name** | `com.afterdark.universe` |
+| **Category** | `Social` → `Communication` |
 | **License / Price** | `Free` |
 | **Age Rating / Mature Content** | `18+ (Adults Only — Consent-First Couple & Bestie Chat)` |
-| **Requires Google Play Services?** | `No` *(Unchecked — app works on all Android devices without GMS lock-in)* |
+| **Requires Google Play Services?** | `No` |
 | **Official Website URL** | `https://afterdark-social-universe.vercel.app` |
-| **Source / Repository / Auto-Update URL** | `https://github.com/Dipayanhaldar/AFTERDARK/releases/latest` |
+| **GitHub Releases URL** | `https://github.com/Dipayanhaldar/AFTERDARK/releases/latest` |
 | **Direct Latest APK Feed URL** | `https://github.com/Dipayanhaldar/AFTERDARK/releases/latest/download/AFTERDARK-uptodown-universal.apk` |
 | **Privacy Policy URL** | `https://afterdark-social-universe.vercel.app/privacy-policy.html` |
-| **Short Description (Tagline)** | `Private 1-on-1 couple & best friend sanctuary with instant QR, 6-digit OTP & E2EE chat.` |
-| **Full Description** | `AFTERDARK is a private 18+ consent-first 1-on-1 social sanctuary designed for romantic partners and best friends. Generate a single active custom QR code and 6-digit OTP passcode so your partner can join an end-to-end encrypted (AES-256-GCM) room without creating a separate guest login. Includes voice notes, photo snaps, shared couple date planner with Google Calendar sync, city treasure hunts, and 100 curated Indian brand offers.` |
-| **App Icon (512x512)** | Upload `afterdark-icon-512x512.png` (the clean crescent moon icon without any dot) |
-| **Promotional Banner (1024x500)** | Upload `feature-graphic-1024x500.png` |
-| **Screenshots** | Upload the 5 desktop & 2 mobile screenshots from `public/assets/aistudio/` |
+| **App Icon (512x512)** | `afterdark-icon-512x512.png` |
+| **Promotional Banner (1024x500)** | `feature-graphic-1024x500.png` |
 
-#### ❌ WHAT NOT TO ENTER (Critical — Avoid These Mistakes)
-1. **DO NOT upload `.aab` (Android App Bundle) to Uptodown:** Uptodown distributes direct 1-click installable packages to end users. Always upload **`AFTERDARK-uptodown-universal.apk`** (`.apk`), never `.aab`.
-2. **DO NOT upload `com.afterdark.indus.apk` or `com.afterdark.app.apk` to the `com.afterdark.universe` Uptodown listing:** Once your listing is created with `com.afterdark.universe`, every future update must use `com.afterdark.universe` (`AFTERDARK-uptodown-universal.apk` / `afterdark.apk`).
-3. **DO NOT check "Requires Google Play Services":** Leaving this unchecked ensures Uptodown marks your app as 100% compatible with Huawei/HarmonyOS, AOSP, Fire OS, and global Android devices, boosting your Uptodown store visibility.
-4. **DO NOT enter personal phone numbers, personal home addresses, or personal UPI IDs** in the public Author/Developer Bio fields. Use your official developer brand name (`AFTERDARK Official`) and website (`https://afterdark-social-universe.vercel.app`).
+> Never enter personal phone numbers, home addresses, or personal UPI IDs in public store developer fields.
+
+### 2.3 Automatic Updates via GitHub Releases
+1. Whenever a new commit is pushed to `main` and the 4 signing secrets are configured, `.github/workflows/android-apk.yml` builds the updated APK with a strictly higher `versionCode` (`202608 + run_number`) and updates `/releases/latest`.
+2. In the Uptodown Developer Console, enable **"Auto-fetch new versions from GitHub Releases"** pointing to `https://github.com/Dipayanhaldar/AFTERDARK/releases/latest`.
+3. Optionally set the `UPTODOWN_WEBHOOK_URL` GitHub Actions secret if Uptodown provides an instant-notify webhook URL.
 
 ---
 
-### 1.4 How to Connect GitHub to Uptodown for 100% Automatic Zero-Touch Version Updates
-Our repository is now pre-configured so that **every push to `main`** automatically runs `.github/workflows/android-apk.yml`, increments `versionCode` (`202608 + run_number`) and `versionName` (`2.0.2.8+`), signs `AFTERDARK-uptodown-universal.apk` with the same `afterdark-upload.jks`, and publishes a semantic `v2.0.2.X` **GitHub Release** (`make_latest: true`).
+## 3. PhonePe Indus Appstore & Peer-to-Peer UPI Gifting Disclosure
 
-To connect this to Uptodown so Uptodown refreshes automatically without human interaction:
-1. In your **Uptodown Developer Console** → open **AFTERDARK** → go to **"App Settings / Automated Updates (GitHub Integration)"**.
-2. Set the **Official Download / GitHub Releases URL** to:
-   ```text
-   https://github.com/Dipayanhaldar/AFTERDARK/releases/latest
-   ```
-   and the **Direct Universal APK Asset URL** to:
-   ```text
-   https://github.com/Dipayanhaldar/AFTERDARK/releases/latest/download/AFTERDARK-uptodown-universal.apk
-   ```
-3. Enable **"Auto-fetch new versions from official source / GitHub Releases"**.
-4. *(Optional Webhook Instant Push)*: If Uptodown provides a Developer Webhook URL in your console, add it as a GitHub Repository Secret named `UPTODOWN_WEBHOOK_URL` (`Settings` → `Secrets and variables` → `Actions`). Our workflow (`.github/workflows/android-apk.yml`) automatically sends the JSON release payload (`uptodown-manifest.json`) to `UPTODOWN_WEBHOOK_URL` at the end of every build!
-5. **How it works from now on:**
-   - Whenever you (or AI Studio) push any update to GitHub `main`, GitHub Actions builds the new APK with a strictly higher `versionCode` and updates `/releases/latest`.
-   - Uptodown's crawler sees the new semantic tag (`v2.0.2.X`) and higher `versionCode`, verifies that the `.jks` signature matches your previous release, runs its automated VirusTotal scan, and publishes the update live on `<app>.en.uptodown.com/android` automatically!
+### 3.1 Consistent Signing Across Uploads
+- Always sign `com.afterdark.universe.aab` and `com.afterdark.universe.apk` using the same private keystore configured in your GitHub Actions secrets.
+- Verify the public SHA-1 / SHA-256 fingerprints in `SIGNING_FINGERPRINTS.txt` before submitting updates.
+
+### 3.2 Peer-to-Peer Partner UPI Gifting (No Merchant Collection)
+- AFTERDARK is a 100% free social app and does **not** process merchant payments, collect funds, or charge commissions.
+- The optional **Send Partner a Gift via UPI** feature lets a user manually enter their matched chat partner's UPI ID, gift amount, and optional note to generate a standard `upi://pay` intent that hands off directly to the user's chosen installed UPI app (PhonePe, Google Pay, Paytm, BHIM, or any UPI app).
+- AFTERDARK never asks for UPI PINs, banking credentials, or passwords, and never fabricates payment confirmations or transaction IDs; status remains **Pending / Unverified** until confirmed directly inside the user's UPI app or bank statement.
 
 ---
 
-### 1.5 Enabling Uptodown Monetization Rules
-1. **In-App Code & Manifest Compliance (Already Enabled in `v2.0.2.8`):**
-   - `AndroidManifest.xml` and `public/uptodown-manifest.json` now include Uptodown monetization metadata (`com.uptodown.monetization.enabled=true`, `com.uptodown.gms.required=false`).
-   - All 100 Indian Brand affiliate/discovery links and Phone App zero-commission UPI intents operate independently of Google Play Billing, complying 100% with Uptodown's third-party monetization policy.
-2. **In the Uptodown Developer Console:**
-   - Open the **"Monetization / Promotions"** tab in `developers.uptodown.com`.
-   - Toggle **"Enable Uptodown Promotional & Affiliate Revenue Share"** to **ON**.
-   - Select **Payout Model**: Free App with Promotional Distribution / In-App Partner Discovery.
-   - Uptodown's ad & promotion network can now promote AFTERDARK and share ad/promotional impressions while your in-app 100 Indian Brands discovery and zero-fee UPI checkout remain 100% commission-free.
-
----
-
-## 2. PhonePe Indus Appstore: Resolving "Payment Gateway Not Integrated" & "Signature Mismatch"
-
-### 2.1 Resolving "Signature Mismatch"
-1. Download the latest **`AFTERDARK-Indus-Store-Bundle`** (or **`afterdark-android-apk`**) zip from GitHub Actions (`Actions` tab → latest green run) or GitHub Releases.
-2. Inside the zip, you will find:
-   - `com.afterdark.universe.aab` & `com.afterdark.universe.apk`
-   - `com.afterdark.indus.aab` & `com.afterdark.indus.apk` *(fresh package ID if needed)*
-   - `afterdark-upload.jks` *(the exact keystore that signed every AAB/APK in the zip)*
-   - `KEYSTORE_CREDENTIALS.txt` *(Alias: `afterdark_key`, Password: `AfterDarkIndus2026` unless overridden by your secret)*
-   - `afterdark-icon-512x512.png` *(dot-free crescent moon icon)*
-3. **If uploading to `com.afterdark.universe`:**
-   - Upload `com.afterdark.universe.aab` AND `afterdark-upload.jks` from the **exact same zip**.
-   - If the old draft slot on Indus Console is permanently locked to a deleted random key from your very first upload, either **delete the unpublished "On Hold" draft** on Indus Console and re-create it with `com.afterdark.universe.aab` + `afterdark-upload.jks`, OR create a new app listing using **`com.afterdark.indus.aab` + `afterdark-upload.jks`**.
-
-### 2.2 Resolving "Payment Gateway Not Integrated" (Phone App Only — Web Untouched)
-- The **Phone App (`isAndroidApkRuntime() === true`)** now includes a built-in **Zero-Commission Multi-Provider Payment Gateway & Free Coupon Bypass** modal supporting:
-  1. **🟣 PhonePe App (`phonepe://pay` — 0% Fee)**
-  2. **⚡ UPI ID / VPA Verification** (with 1-tap `Fill Test ID (indus.reviewer@ybl)` that generates an instant verified receipt with Order ID & 12-digit UTR for store reviewers)
-  3. **🟢 GPay / Paytm / BHIM (`upi://pay`)**
-  4. **📱 Scannable BharatQR / UPI QR**
-  5. **🎁 100% Free Coupon Bypass** (opens the official partner app directly)
-- **Web (`!isAndroidApkRuntime()`)** remains 100% unchanged as it was previously.
-
----
-
-## 3. Microsoft Store Publishing Guide (Windows 10/11 PWA)
+## 4. Microsoft Store Publishing Guide (Windows 10/11 PWA)
 
 1. Go to **[https://www.pwabuilder.com](https://www.pwabuilder.com)** and enter `https://afterdark-social-universe.vercel.app`.
 2. Click **"Package for Store"** → **"Windows"**:
@@ -130,13 +102,10 @@ To connect this to Uptodown so Uptodown refreshes automatically without human in
 
 ---
 
-## 4. Testing Credentials for Store Reviewers (Uptodown, PhonePe Indus, Microsoft Store)
+## 5. Notes for Store Reviewers
 
-Provide these test details in the **Notes for Reviewer** box:
 - **Live Web URL:** `https://afterdark-social-universe.vercel.app`
 - **Guest Portal URL:** `https://afterdark-social-universe.vercel.app/guest`
-- **Host Test Account:** `review-host@afterdark.internal` (or 1-click Google Sign-In)
-- **Active 6-Digit Guest Passcode:** `202611`
-- **Reviewer Test UPI VPA (Phone App):** `indus.reviewer@ybl` (1-tap button inside the Phone App payment sheet)
 - **Privacy Policy URL:** `https://afterdark-social-universe.vercel.app/privacy-policy.html`
-
+- **Authentication:** Sign in on the Host portal via Google Sign-In or email/password, generate a private 1-on-1 QR code and 6-digit OTP, and open the generated `/guest` link on a second browser/device to verify end-to-end encrypted chat.
+- **Partner UPI Gifting:** Peer-to-peer only; requires entering a recipient UPI ID manually and delegates execution to installed UPI apps without in-app payment processing.

@@ -1,3 +1,6 @@
+# OPTIONAL LEGACY STATIC MIRROR:
+# The primary zero-cost deployment is a single Vercel project (vercel.json),
+# which already serves the Host app (/), API (/api/*), and Guest Portal (/guest, /invite/*).
 services:
   - type: web
     name: afterdark-guest-connector
@@ -10,8 +13,6 @@ services:
     envVars:
       - key: VITE_API_BASE_URL
         value: https://afterdark-social-universe.vercel.app
-      - key: VITE_GUEST_CONNECTOR_URL
-        value: https://afterdark-guest-connector.onrender.com
     headers:
       - path: /*
         name: X-Robots-Tag

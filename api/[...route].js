@@ -14,11 +14,7 @@ import { brandCatalog, CITY_PROFILES, analyzeChatContextLocally } from '../src/c
 import {
   APP_VERSION,
   APP_VERSION_TAG,
-  APP_VERSION_CODENAME,
-  VERSION_SEGMENTS,
-  VERSION_UPDATE_LOCATIONS,
-  STORE_COMPATIBILITY_MATRIX,
-  VERSION_CHANGELOG
+  APP_VERSION_CODENAME
 } from '../src/version-manifest.js';
 import {
   verifyOtpSignature,
@@ -605,10 +601,77 @@ function evaluateServerTraffic(req, action = '') {
   };
 }
 
+function parseAllowedCorsOriginsEnv() {
+  return String(process.env.ALLOWED_CORS_ORIGINS || '')
+    .split(',')
+    .map((item) => item.trim().replace(/\/+$/, ''))
+    .filter(Boolean);
+}
+
+export function resolveAllowedCorsOrigin(req) {
+  const rawOrigin = String(req?.headers?.origin || '').trim();
+  if (!rawOrigin) {
+    return { originProvided: false, originAllowed: true, allowedOrigin: '' };
+  }
+
+  let parsedOrigin = null;
+  try {
+    parsedOrigin = new URL(rawOrigin);
+  } catch {
+    return { originProvided: true, originAllowed: false, allowedOrigin: '' };
+  }
+
+  const isNativeScheme = parsedOrigin.protocol === 'capacitor:' || parsedOrigin.protocol === 'ionic:';
+  const normalizedOrigin = isNativeScheme
+    ? `${parsedOrigin.protocol}//${parsedOrigin.host.toLowerCase()}`
+    : parsedOrigin.origin;
+  if (!normalizedOrigin || normalizedOrigin === 'null') {
+    return { originProvided: true, originAllowed: false, allowedOrigin: '' };
+  }
+  const reqHostHeader = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+
+  // 1. Exact same-origin match against incoming Host / X-Forwarded-Host
+  if (reqHostHeader && parsedOrigin.host.toLowerCase() === reqHostHeader) {
+    return { originProvided: true, originAllowed: true, allowedOrigin: normalizedOrigin };
+  }
+
+  // 2. Canonical AFTERDARK web, legacy guest portal, and Capacitor native origins
+  const staticAllowedOrigins = new Set([
+    'https://afterdark-social-universe.vercel.app',
+    'https://afterdark-guest-connector.onrender.com',
+    'capacitor://localhost',
+    'ionic://localhost',
+    'https://localhost',
+    'http://localhost',
+    ...parseAllowedCorsOriginsEnv()
+  ]);
+  if (staticAllowedOrigins.has(normalizedOrigin)) {
+    return { originProvided: true, originAllowed: true, allowedOrigin: normalizedOrigin };
+  }
+
+  // 3. Project-scoped Vercel preview deployments only (never wildcard *.vercel.app)
+  if (/^https:\/\/afterdark-social-universe(?:-[a-z0-9-]+)?\.vercel\.app$/i.test(normalizedOrigin)) {
+    return { originProvided: true, originAllowed: true, allowedOrigin: normalizedOrigin };
+  }
+
+  // 4. Local development loopback origins
+  if (/^https?:\/\/(localhost|127\.0\.0\.1)(:\d{2,5})?$/i.test(normalizedOrigin)) {
+    return { originProvided: true, originAllowed: true, allowedOrigin: normalizedOrigin };
+  }
+
+  return { originProvided: true, originAllowed: false, allowedOrigin: '' };
+}
+
 function setCorsHeaders(req, res, trafficInfo = null) {
-  const origin = req?.headers?.origin || '*';
-  res.setHeader('Access-Control-Allow-Origin', origin);
-  res.setHeader('Access-Control-Allow-Credentials', 'true');
+  const corsDecision = resolveAllowedCorsOrigin(req);
+  res.setHeader('Vary', 'Origin');
+  if (corsDecision.originProvided && corsDecision.originAllowed && corsDecision.allowedOrigin) {
+    res.setHeader('Access-Control-Allow-Origin', corsDecision.allowedOrigin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
+  }
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader(
     'Access-Control-Allow-Headers',
@@ -632,6 +695,7 @@ function setCorsHeaders(req, res, trafficInfo = null) {
       res.setHeader('X-AfterDark-Bot-Challenge', 'required');
     }
   }
+  return corsDecision;
 }
 
 function getClientIp(req, body = {}) {
@@ -1093,8 +1157,13 @@ async function formatMessageDocAsync(m, defaultRole = 'creator', verificationCod
 }
 
 export default async function handler(req, res) {
-  setCorsHeaders(req, res);
+  const corsDecision = setCorsHeaders(req, res);
   if (req.method === 'OPTIONS') {
+    if (corsDecision.originProvided && !corsDecision.originAllowed) {
+      res.statusCode = 403;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      return res.end(JSON.stringify({ error: 'Origin not allowed.' }));
+    }
     res.statusCode = 204;
     return res.end();
   }
@@ -1217,10 +1286,6 @@ export default async function handler(req, res) {
           version: APP_VERSION,
           versionTag: APP_VERSION_TAG,
           codename: APP_VERSION_CODENAME,
-          segments: VERSION_SEGMENTS,
-          updateLocations: VERSION_UPDATE_LOCATIONS,
-          storeMatrix: STORE_COMPATIBILITY_MATRIX,
-          changelog: VERSION_CHANGELOG,
           indianBrandsCount: brandCatalog.length,
           traffic: trafficInfo
         },
@@ -1233,20 +1298,13 @@ export default async function handler(req, res) {
         res,
         200,
         {
-          repoName: 'afterdark-guest-connector',
-          sourceDir: 'guest-site',
-          renderServiceName: 'afterdark-guest-connector',
-          renderUrl: 'https://afterdark-guest-connector.onrender.com',
-          autoDeploy: true,
-          e2eeProtocol: 'AD_E2EE_V1 (AES-256-GCM + PBKDF2-SHA256 50,000 iterations)',
-          zeroKnowledgeUrlSignature: 'ad1_<sha256_commitment>',
+          canonicalGuestUrl: 'https://afterdark-social-universe.vercel.app/guest',
+          deploymentMode: 'single-vercel-origin',
           features: [
-            'End-to-End Encrypted Guest Chat (AES-256-GCM) with OTP & Custom Passphrase Lock',
-            'Identical AfterDark Dark-Luxury Theme & 3D Romantic Rooftop Scene',
-            'Contextual One-Sided In-Chat Brand Ads (InChatBrandPromoCard)',
-            'Direct Flipkart Official Redirect & Flipkart Minutes Quick Bar',
-            `Built-in ${brandCatalog.length}+ Indian Brand Store & Local Cafe Discovery`,
-            'Render Blueprint (render.yaml) & GitHub Actions Auto-Deploy Workflow'
+            'Private 1-on-1 encrypted chat with 6-digit OTP & optional passphrase lock',
+            'Instant custom QR code and shareable guest invite link',
+            'Contextual Indian brand discovery and direct partner links',
+            'Peer-to-peer partner UPI gifting via user-entered recipient UPI ID'
           ]
         },
         req

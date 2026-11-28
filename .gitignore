@@ -33,3 +33,9 @@ service-account*.json
 firebase-adminsdk*.json
 .secrets/
 secrets/
+KEYSTORE_CREDENTIALS.txt
+KEYSTORE-CREDENTIALS.txt
+*.cer
+.playwright-cli/
+.verify/
+

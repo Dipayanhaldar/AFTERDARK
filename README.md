@@ -96,30 +96,36 @@ Optimized with camera-notch safe-area protection, responsive touch controls, and
 
 ## 📦 Multi-Store Android APK & Auto-Update Distribution
 
-Every push to `main` (or tag `v*`) triggers `.github/workflows/android-apk.yml`, which compiles, signs (V1 + V2 + V3 RSA-2048), and publishes a new semantic release to **GitHub Releases**.
+Every push to `main` (or tag `v*`) triggers `.github/workflows/android-apk.yml`. When the private Android signing secrets (`ANDROID_KEYSTORE_BASE64`, `ANDROID_KEYSTORE_PASSWORD`, `ANDROID_KEY_ALIAS`, `ANDROID_KEY_PASSWORD`) are configured in GitHub Secrets, the workflow compiles, signs (V1 + V2 + V3 RSA-2048), and publishes a new semantic release to **GitHub Releases** (never publishing private `.jks` signing keys).
 
 | Store / Platform | Package ID | Artifact to Use | Auto-Sync / Update Mechanism |
 | :--- | :--- | :--- | :--- |
-| **🟢 Uptodown Android Store** | `com.afterdark.universe` | `AFTERDARK-uptodown-universal.apk` | **100% Automated**: Uptodown tracks `/releases/latest` and `public/uptodown-manifest.json` (`versionCode 202608 + run_number`). Every GitHub push auto-publishes a higher `versionCode` for hands-free Uptodown refresh. |
-| **🟣 PhonePe Indus Appstore** | `com.afterdark.universe` (or `com.afterdark.indus`) | `com.afterdark.universe.aab` + `afterdark-upload.jks` | Includes Phone App-only Zero-Commission PhonePe/UPI Intent Gateway + 100% Free Coupon Bypass & matching `.jks` keystore in the release bundle. |
+| **🟢 Uptodown Android Store** | `com.afterdark.universe` | `AFTERDARK-uptodown-universal.apk` | **100% Automated**: Uptodown tracks `/releases/latest` and `public/uptodown-manifest.json` (`versionCode 202608 + run_number`). Every signed GitHub Release publishes a higher `versionCode`. |
+| **🟣 PhonePe Indus Appstore** | `com.afterdark.universe` (or `com.afterdark.indus`) | `com.afterdark.universe.aab` / `.apk` | Includes peer-to-peer partner UPI gifting intents (user-entered recipient UPI ID) and 100 curated Indian brand links. Sign with your private upload keystore stored only in GitHub Secrets. |
 | **🪟 Microsoft Store (Windows 10/11)** | `com.afterdark.universe` | Hosted PWA (`manifest.webmanifest`) | Auto-updates live from the production web deployment via PWABuilder. |
-| **📲 Direct GitHub APK** | `com.afterdark.universe` | `afterdark.apk` | Permanent `/releases/latest/download/afterdark.apk` link always serves the newest build. |
+| **📲 Direct GitHub APK** | `com.afterdark.universe` | `afterdark.apk` | Permanent `/releases/latest/download/afterdark.apk` link serves the latest signed release build. |
 
-> 📖 **Full Step-by-Step Store Submission, Keystore & Uptodown Auto-Sync Guide:** See [`docs/PRODUCTION_PUBLISHING_KEYSTORE_GUIDE.md`](docs/PRODUCTION_PUBLISHING_KEYSTORE_GUIDE.md).
+> 📖 **Full Step-by-Step Store Submission, Private Keystore & Uptodown Auto-Sync Guide:** See [`docs/PRODUCTION_PUBLISHING_KEYSTORE_GUIDE.md`](docs/PRODUCTION_PUBLISHING_KEYSTORE_GUIDE.md).
 
 ---
 
-## ⚙️ Runtime Configuration & Local Development
+## ⚙️ Runtime Configuration & Deployment (Single Zero-Cost Vercel Deployment)
 
-### Environment Variables (Serverless / Backend)
-Configure these in your deployment provider (never commit secrets to the repository; see `.env.example`):
+AFTERDARK is designed to run on **one free-tier Vercel deployment** (`vercel.json`) that serves the Host web app (`/`), the backend API (`/api/*`), and the Guest Portal (`/guest`, `/invite/*`) from the same origin, backed by MongoDB Atlas and Firebase Authentication.
 
-- `MONGODB_URI` — MongoDB Atlas connection string for the AFTERDARK database.
-- `MONGODB_DB` — Database name (e.g., `afterdark`).
-- `JWT_SECRET` — Long random secret used to sign HTTP-only session cookies and hash invite tokens.
-- `RESEND_API_KEY` — API key for transactional password-reset emails via Resend.
-- `FROM_EMAIL` — Verified sender address (e.g., `AFTERDARK <login@your-verified-domain>`).
-- `APP_URL` — Canonical public URL (e.g., `https://afterdark-social-universe.vercel.app`).
+### Minimum Required Production Environment Variables (Vercel)
+Configure these privately in your Vercel Project Settings → Environment Variables (never commit `.env` or expose server secrets via `VITE_*`; see `.env.example` for optional overrides):
+
+- `AFTERDARK_SESSION_SECRET` — Cryptographically random HMAC-SHA256 signing secret (minimum 32 characters; generate via `openssl rand -hex 32`).
+- `MONGODB_URI` — MongoDB Atlas connection string shared across all serverless invocations.
+
+### Optional Environment Variables
+- `MONGODB_DB` — MongoDB database name (default: `afterdark`).
+- `VITE_FIREBASE_API_KEY`, `VITE_FIREBASE_AUTH_DOMAIN`, `VITE_FIREBASE_PROJECT_ID`, `VITE_FIREBASE_APP_ID`, `VITE_FIREBASE_DATABASE_ID` — Public Firebase web config for Google Sign-In.
+- `FIREBASE_PROJECT_ID` — Optional server-side audience override for Firebase ID token verification.
+- `CLOUDFLARE_TURNSTILE_SECRET_KEY`, `ALLOWED_GOOGLE_GROUP_EMAILS`, `ALLOWED_EMAIL_DOMAINS`, `ALLOWED_CORS_ORIGINS`, `AUTH_BRIDGE_ORIGIN` — Optional security/access overrides (disabled by default).
+- `VITE_API_BASE_URL` — Leave empty on a single Vercel deployment (same-origin `/api` is auto-detected); set only for native Android APK builds or an external static mirror.
+- `VITE_GOOGLE_MAPS_API_KEY` — Optional Google Maps API key (free Google Maps search links work without it).
 
 ### Local Development Commands
 
@@ -127,36 +133,21 @@ Configure these in your deployment provider (never commit secrets to the reposit
 npm install
 npm run dev          # Starts Express + Vite server on http://localhost:3000
 npm run build        # Builds production web bundle into dist/
-npm test             # Runs all 16 E2EE, version manifest, and room-isolation unit tests
-node scripts/configure-android-apk.mjs  # Generates dot-free PNG icons, Android resources & uptodown-manifest.json
+npm test             # Runs E2EE, auth/OTP, P2P UPI gifting, and security hardening unit tests
+node scripts/configure-android-apk.mjs  # Generates PNG icons, Android resources & uptodown-manifest.json
 ```
 
 ---
 
-## 🧭 Developer Version Manifest & Release Sequence
-
-> **Note:** Version numbers and update-location metadata are maintained in GitHub (`README.md`, `package.json`, `src/version-manifest.js`, `public/uptodown-manifest.json`) for developer tracking and automated store crawlers, and remain hidden from the user-facing web UI.
+## 🧭 Release Manifest & Sequential History
 
 ### Current Version: `2.0.2.8` (`versionCode: 202608 + run_number`)
 **Format:** `MAJOR_GEN . STORE_CHANNEL . FEATURE_MILESTONE . UPDATE_PATCH_LOC`
 
-| Segment | Value | Meaning | Update Locations |
-| :--- | :--- | :--- | :--- |
-| **1. `MAJOR_GEN`** | `2` | Generation 2 Dual-Site Host + Guest 1-on-1 E2EE Architecture | `src/main.jsx`, `src/GuestApp.jsx`, `src/couple-sync.js` |
-| **2. `STORE_CHANNEL`** | `0` | Universal Cross-Device & Store Channel (Web, PWA, Uptodown Android Store, PhonePe Indus Appstore, Microsoft Store PWA) | `manifest.webmanifest`, `capacitor.config.json`, `scripts/configure-android-apk.mjs`, `public/uptodown-manifest.json` |
-| **3. `FEATURE_MILESTONE`** | `2` | 100 Top Indian Brands In-Chat Catalog + Google Account Auth + Adaptive Surge Traffic Control | `src/indian-brands-100.js`, `src/google-auth.js`, `src/traffic-control.js` |
-| **4. `UPDATE_PATCH_LOC`** | `8` | Uptodown Universal APK Auto-Sync & Monetization Compliance + PhonePe Indus `.jks` Keystore Bundle + Developer README Showcase | `.github/workflows/android-apk.yml`, `scripts/configure-android-apk.mjs`, `README.md`, `docs/PRODUCTION_PUBLISHING_KEYSTORE_GUIDE.md` |
-
-### Complete Sequential Release History
-
 | Version | Date | `versionCode` | Release Summary |
 | :--- | :--- | :--- | :--- |
-| **`v2.0.2.8`** *(Current)* | `2026-11-09` | `202608+` | **Uptodown Auto-Sync & Monetization Release**: Added `AFTERDARK-uptodown-universal.apk`, `public/uptodown-manifest.json`, automatic GitHub push-to-release CI trigger for hands-free Uptodown version refresh, Uptodown monetization metadata, and updated README with live buttons & sequential screenshots. |
-| **`v2.0.2.7`** | `2026-11-09` | `202600+` | **PhonePe Indus Appstore Resolution & Persistent `.jks` Bundle**: Added Phone App-only (`isAndroidApkRuntime()`) Zero-Commission PhonePe/UPI Intent Gateway & 100% Free Coupon Bypass (keeping Web untouched), persistent `afterdark-upload.jks` signing across runs, and dot-free crescent moon launcher icons. |
-| **`v2.0.2.6`** | `2026-11-08` | `202600` | **Hardened Security & Surge Bot Shield**: Added Flirty Human Surge Bot Quiz, Single-Guest cryptographic room lock, anti-chat-merge verification suite, and isolated temp DB storage. |
-| **`v2.0.2.3`** | `2026-11-05` | `202503` | **100 Indian Brands & Native APK Audio**: Integrated 100 Top Indian Brands catalog, 1-click Google Sign-In, Adaptive Traffic Control, and Android APK Crystal Santoor notification chime. |
-| **`v2.0.1.2`** | `2026-11-05` | `202502` | **E2EE Plaintext Unlock & Notch Safe-Area**: Fixed `AD_E2EE_V1` host-side decryption and added mobile camera-notch safe-area padding. |
-| **`v2.0.0.1`** | `2026-11-04` | `202501` | **Gen-2 Foundation**: Initial Dual-Site Host + Guest pairing with 6-digit OTP and custom QR code themes. |
-
-
-
+| **`v2.0.2.8`** *(Current)* | `2026-11-09` | `202608+` | **Unified Single-Origin Deployment, P2P Partner UPI Gifting & Security Hardening**: Unified Host + `/api` + `/guest` on single Vercel deployment, refactored partner gifting to strict peer-to-peer UPI intents (user-entered recipient UPI ID, zero fabricated receipts), enforced strict CORS allowlisting and fail-secure production secrets, and moved Android signing strictly to private GitHub Secrets. |
+| **`v2.0.2.6`** | `2026-11-08` | `202600` | **Hardened Security & Surge Bot Shield**: Added Flirty Human Surge Bot Quiz, Single-Guest cryptographic room lock, anti-chat-merge verification suite, and persistent room revocation. |
+| **`v2.0.2.3`** | `2026-11-05` | `202503` | **100 Indian Brands & Native APK Audio**: Integrated 100 Top Indian Brands catalog, 1-click Google Sign-In, Adaptive Traffic Control, and Android APK notification chime. |
+| **`v2.0.1.2`** | `2026-11-05` | `202502` | **E2EE Plaintext Unlock & Notch Safe-Area**: Improved host-side decryption and added mobile camera-notch safe-area padding. |
+| **`v2.0.0.1`** | `2026-11-04` | `202501` | **Gen-2 Foundation**: Initial Host + Guest pairing with 6-digit OTP and custom QR code themes. |

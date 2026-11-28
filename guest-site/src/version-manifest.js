@@ -1,170 +1,193 @@
 /**
- * AFTERDARK Semantic 4-Segment Version & Update Location Manifest
+ * AFTERDARK Semantic 4-Segment Version Manifest (Guest Portal)
  *
  * Format: MAJOR_GEN . PLATFORM_CHANNEL . FEATURE_MILESTONE . PATCH_SCOPE
- * Current Release: 2.0.2.3
- *
- * Segment Meaning:
- * - [2] Major Generation 2: Dual-Site Host + Guest AES-256-GCM E2EE Architecture (AD_E2EE_V1)
- * - [0] Platform Channel 0: Universal Cross-Device & Multi-Store Production Channel
- *       (Web, PWA, Android APK, Amazon Appstore, PhonePe Indus, Samsung Galaxy Store, GitHub Releases)
- * - [2] Feature Milestone 2: 100 Top Indian Brands In-Chat Catalog + Google Account Auth + Adaptive Traffic Control
- * - [3] Patch & Scope 3: Native Android APK Animated Notification & Distinct Santoor Audio + Camera Notch Safe-Area
+ * Current Release: 2.0.2.8
  */
 
-export const APP_VERSION = '2.0.2.5';
-export const APP_VERSION_TAG = 'v2.0.2.5';
-export const APP_VERSION_CODENAME = 'Moonlight Santoor · Zero-Blink Chat & Privacy Hardening';
-export const APP_RELEASE_DATE = '2026-11-06';
+export const APP_VERSION = '2.0.2.8';
+export const APP_VERSION_TAG = 'v2.0.2.8';
+export const APP_VERSION_CODENAME = 'Private Couple Sanctuary · P2P Partner Gifting · Unified Web & Android';
+export const APP_RELEASE_DATE = '2026-11-09';
 
 export const VERSION_SEGMENTS = [
   {
     index: 1,
     digit: '2',
     code: 'MAJOR_GEN',
-    title: 'Gen-2 Dual-Site Host + Guest Core',
+    title: 'Gen-2 Host + Guest 1-on-1 Core',
     meaning:
-      'Dual-site Host & Guest 1-on-1 private room architecture with 6-digit passcode pairing.',
-    hintLocation: 'src/main.jsx · src/GuestApp.jsx · src/couple-sync.js'
+      'Private 1-on-1 Host & Guest room architecture with custom QR pairing and 6-digit OTP verification.',
+    hintLocation: 'Host & Guest Pairing Core'
   },
   {
     index: 2,
     digit: '0',
     code: 'STORE_CHANNEL',
-    title: 'Universal Multi-Store & Cross-Runtime Build',
+    title: 'Web, PWA & Android Distribution Channel',
     meaning:
-      'Unified compatibility across Desktop/Mobile Web, PWA, Android APK, Amazon Appstore, PhonePe Indus Appstore, Samsung Galaxy Store & GitHub Releases.',
-    hintLocation: 'manifest.webmanifest · capacitor.config.json · scripts/configure-android-apk.mjs'
+      'Unified compatibility across Desktop/Mobile Web, installable PWA, Uptodown Universal APK, PhonePe Indus Appstore, Microsoft Store (PWA) & GitHub Releases.',
+    hintLocation: 'Web PWA & Android Packaging'
   },
   {
     index: 3,
     digit: '2',
     code: 'FEATURE_MILESTONE',
-    title: '100 Top Indian Brands + Google Auth + Traffic Shield',
+    title: '100 Top Indian Brands + Google Sign-In + Adaptive Traffic Shield',
     meaning:
-      '100 curated Indian brands for in-chat contextual ads & Flipkart redirects, 1-click Google Account Sign-In, and Adaptive Surge Traffic Control.',
-    hintLocation: 'src/indian-brands-100.js · src/google-auth.js · src/traffic-control.js'
+      '100 curated Indian brands for in-chat discovery & direct brand links, 1-click Google Sign-In, and adaptive surge protection.',
+    hintLocation: 'Brand Catalog, Auth & Surge Shield'
   },
   {
     index: 4,
-    digit: '5',
+    digit: '8',
     code: 'UPDATE_PATCH_LOC',
-    title: 'Zero-Blink Chat Typing + Public API/App ID Privacy Hardening',
+    title: 'Unified Single-Origin Deployment, P2P Partner UPI Gifting & Hardened Auth',
     meaning:
-      'Eliminated BroadcastChannel self-echo loop and poll re-render blinking during chat typing, and removed all exposed API/App/Device IDs from public links and bundles.',
-    hintLocation: 'src/couple-sync.js · src/main.jsx · src/GuestApp.jsx · src/google-auth.js · api/[...route].js'
+      'Unified Vercel host/API/guest deployment, peer-to-peer partner UPI intent gifting with user-entered recipient UPI IDs, and hardened session & revocation persistence.',
+    hintLocation: 'Unified Deployment, P2P Gifting & Security'
   }
 ];
 
 export const VERSION_UPDATE_LOCATIONS = [
   {
-    id: 'loc-version-core',
-    version: '2.0.2.5',
-    area: 'Version & Telemetry Engine',
-    file: 'src/version-manifest.js',
+    id: 'loc-uptodown-autosync',
+    version: '2.0.2.8',
+    area: 'Uptodown Universal Android APK & Release Sync',
+    file: 'Android Universal Release Pipeline',
     status: 'UPDATED',
-    summary: '4-segment semantic version decoder (2.0.2.5), update-location map, and multi-store readiness matrix.'
+    summary:
+      'Universal all-ABI Android APK distribution with semantic versioning, Play-Services-free standalone execution, and automated release metadata.'
+  },
+  {
+    id: 'loc-p2p-upi-gifting',
+    version: '2.0.2.8',
+    area: 'Peer-to-Peer Partner UPI Gifting',
+    file: 'Partner Gifting & UPI Intent Flow',
+    status: 'UPDATED',
+    summary:
+      'Strictly peer-to-peer UPI intent generation using the chat partner’s manually entered UPI ID, sender-chosen amount, optional note, and available UPI apps with honest pending status.'
+  },
+  {
+    id: 'loc-version-core',
+    version: '2.0.2.8',
+    area: 'Release Metadata & Platform Matrix',
+    file: 'Release Metadata Module',
+    status: 'UPDATED',
+    summary: '4-segment semantic version decoder (2.0.2.8) and cross-platform Web, PWA, and Android readiness matrix.'
   },
   {
     id: 'loc-apk-notif-audio',
-    version: '2.0.2.5',
-    area: 'Android APK Notification & 3-Way Sound Synthesizer',
-    file: 'src/notification-sound.js · scripts/configure-android-apk.mjs',
+    version: '2.0.2.6',
+    area: 'Android Notification & Audio Synthesizer',
+    file: 'Audio & Notification Experience',
     status: 'UPDATED',
     summary:
-      'Added distinct Android APK Crystal Santoor & Sub-Bass chime + POST_NOTIFICATIONS permission + animated APK heads-up notification banner.'
+      'Distinct Android chime, notification support, and animated heads-up message banner.'
   },
   {
     id: 'loc-100-indian-brands',
-    version: '2.0.2.5',
-    area: '100 Top Indian Brands In-Chat Ad Engine',
-    file: 'src/indian-brands-100.js · src/commerce-data.js',
+    version: '2.0.2.6',
+    area: '100 Top Indian Brands In-Chat Catalog',
+    file: 'Indian Brand Discovery Engine',
     status: 'UPDATED',
     summary:
-      'Expanded in-chat commerce catalog to 100 Top Indian Brands across Quick Commerce, Food, Fashion, Jewellery, Beauty, Gadgets, Stays & OTT.'
+      '100 curated Indian brands across Quick Commerce, Food, Fashion, Jewellery, Beauty, Gadgets, Stays & OTT.'
   },
   {
     id: 'loc-traffic-control',
-    version: '2.0.2.5',
+    version: '2.0.2.6',
     area: 'Adaptive Traffic Control & Surge Protection',
-    file: 'src/traffic-control.js · api/[...route].js',
+    file: 'Traffic & Reliability Layer',
     status: 'UPDATED',
     summary:
-      'Token-bucket rate limiter, priority couple-chat lane, request coalescing, automatic exponential backoff retry, and live load telemetry.'
+      'Token-bucket rate limiter, priority couple-chat lane, request coalescing, and automatic exponential backoff retry.'
   },
   {
     id: 'loc-google-auth',
-    version: '2.0.2.5',
-    area: 'Google Account Authentication (Web & APK)',
-    file: 'src/google-auth.js · api/[...route].js',
+    version: '2.0.2.6',
+    area: 'Google Account Authentication (Web & Android)',
+    file: 'Authentication Layer',
     status: 'UPDATED',
     summary:
-      'Environment-variable-backed Google Sign-In with official Google button, in-memory token management, and instant backend session issuing.'
+      'Firebase-backed Google Sign-In with secure server-verified session tokens and persistent room state.'
   },
   {
     id: 'loc-e2ee-notch',
     version: '2.0.2.2',
-    area: 'E2EE Plaintext Unlock & Mobile Notch Safe-Area',
-    file: 'src/e2ee-crypto.js · src/style.css',
+    area: 'End-to-End Encrypted Chat & Mobile Safe-Area',
+    file: 'Encryption & Mobile Layout',
     status: 'VERIFIED',
     summary:
-      'Eliminated raw AD_E2EE_V1 ciphertext display in unlocked rooms and enforced viewport-fit=cover + safe-area top padding across all mobile screens.'
+      'Zero-knowledge encrypted messaging with seamless mobile notch safe-area support across devices.'
   }
 ];
 
 export const STORE_COMPATIBILITY_MATRIX = [
   {
-    storeId: 'amazon-appstore',
-    name: 'Amazon Appstore',
-    packageId: 'com.afterdark.social',
+    storeId: 'uptodown-android',
+    name: 'Uptodown Android App Store',
+    packageId: 'com.afterdark.universe',
     status: 'READY',
-    features: 'Fire OS / Android 9–15 compatible · Adaptive Icon · Hardware Accelerated WebView'
+    features: 'Universal APK (All ABIs) · Play-Services-Free · Automated Semantic Release Metadata'
   },
   {
     storeId: 'phonepe-indus',
     name: 'PhonePe Developer (Indus Appstore)',
-    packageId: 'com.afterdark.social',
+    packageId: 'com.afterdark.universe',
     status: 'READY',
-    features: '100 Indian Brands · Hinglish/Regional UI · UPI & Indian Commerce Deep-Links'
+    features: 'Signed AAB & APK · 100 Indian Brands · Peer-to-Peer UPI Partner Gifting'
   },
   {
-    storeId: 'samsung-galaxy-store',
-    name: 'Samsung Galaxy Store',
-    packageId: 'com.afterdark.social',
+    storeId: 'microsoft-store-pwa',
+    name: 'Microsoft Store (Windows 10/11 Free PWA)',
+    packageId: 'com.afterdark.universe',
     status: 'READY',
-    features: 'One UI DeX & Foldable Multi-Window (`resizeableActivity="true"`) · Infinity-O Punch-Hole Safe-Area'
+    features: 'Free Hosted Web/PWA · Instant Auto-Updating Web Experience'
   },
   {
     storeId: 'github-releases-pwa',
     name: 'GitHub Releases APK & Universal PWA',
-    packageId: 'com.afterdark.social',
+    packageId: 'com.afterdark.universe',
     status: 'READY',
-    features: 'Automated CI/CD signed debug/release APK + standalone installable Web App Manifest'
+    features: 'Automated CI/CD signed release APK + standalone installable Web App Manifest'
   }
 ];
 
 export const VERSION_CHANGELOG = [
   {
-    version: '2.0.2.3',
-    date: '2026-11-05',
+    version: '2.0.2.8',
+    date: '2026-11-09',
     badge: 'CURRENT RELEASE',
     highlights: [
-      '4-Segment Semantic Version System (2.0.2.3) with live Update Location Inspector',
-      'Android APK Native Notification Banner with smooth spring animation & dedicated Santoor chime distinct from Web Host/Guest sounds',
-      '100 Top Indian Brands integrated into the In-Chat Contextual Ad & Surprise Drop Engine',
-      'Adaptive Traffic Control & Surge Protection System (Priority Chat Lane + Request Coalescing + Auto-Backoff)',
-      '1-Click Google Account Authentication via Firebase Auth for Web & Android APK',
-      'Universal compatibility for Amazon Appstore, PhonePe Indus Appstore, Samsung Galaxy Store (Foldables/One UI), and all browsers'
+      'Unified single-origin deployment serving Host web app, API, and /guest portal together with persistent MongoDB storage',
+      'Peer-to-peer partner UPI gifting using user-entered recipient UPI IDs across installed UPI apps with no fabricated payment receipts',
+      'Hardened session signing, strict CORS origin allowlisting, and private CI secret-based Android release signing'
+    ]
+  },
+  {
+    version: '2.0.2.6',
+    date: '2026-11-08',
+    badge: 'MILESTONE',
+    highlights: [
+      'Auto-incrementing Android versionCode, adaptive surge protection, and single-guest room lock'
+    ]
+  },
+  {
+    version: '2.0.2.3',
+    date: '2026-11-05',
+    badge: 'CORE 2.0',
+    highlights: [
+      '100 Top Indian Brands integrated into contextual in-chat discovery and brand links',
+      '1-Click Google Account Authentication and Adaptive Surge Traffic Control'
     ]
   },
   {
     version: '2.0.1.2',
     date: '2026-11-05',
-    badge: 'PREVIOUS',
+    badge: 'SECURITY PATCH',
     highlights: [
-      'Fixed raw AD_E2EE_V1 ciphertext display on Main Host chat when Guest sends messages',
-      'Added mobile camera notch safe-area padding and animated Crescent Moon brand logo',
-      'Added custom Android APK launcher icon generator in CI workflow'
+      'Improved host & guest encrypted message sync and mobile camera notch safe-area layout'
     ]
   },
   {
@@ -172,7 +195,7 @@ export const VERSION_CHANGELOG = [
     date: '2026-11-04',
     badge: 'FOUNDATION',
     highlights: [
-      'Initial Gen-2 AES-256-GCM E2EE Guest + Host pairing with 6-digit OTP and QR code'
+      'Initial Gen-2 Host + Guest 1-on-1 pairing with 6-digit OTP and custom QR code'
     ]
   }
 ];
@@ -183,11 +206,11 @@ export function decodeVersionString(versionStr = APP_VERSION) {
     .replace(/^v/i, '')
     .split('.');
   return {
-    raw: `${parts[0] || '2'}.${parts[1] || '0'}.${parts[2] || '2'}.${parts[3] || '3'}`,
+    raw: `${parts[0] || '2'}.${parts[1] || '0'}.${parts[2] || '2'}.${parts[3] || '8'}`,
     majorGen: Number(parts[0] || 2),
     platformChannel: Number(parts[1] || 0),
     featureMilestone: Number(parts[2] || 2),
-    patchScope: Number(parts[3] || 3),
+    patchScope: Number(parts[3] || 8),
     segments: VERSION_SEGMENTS,
     updateLocations: VERSION_UPDATE_LOCATIONS,
     storeMatrix: STORE_COMPATIBILITY_MATRIX

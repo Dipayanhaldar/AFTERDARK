@@ -305,7 +305,7 @@ function generateWebAndStorePngIcons() {
     const resolvedVersionCode = 202608 + runNumber;
     const resolvedVersionName = runNumber > 0 ? `2.0.2.${8 + runNumber}` : '2.0.2.8';
     const resolvedAppName = String(process.env.ANDROID_APP_NAME || 'AFTERDARK').trim();
-    const repoSlug = String(process.env.GITHUB_REPOSITORY || 'afterdark-universe/AFTERDARK').trim();
+    const repoSlug = String(process.env.GITHUB_REPOSITORY || 'Dipayanhaldar/AFTERDARK').trim();
 
     const uptodownManifest = {
       app_name: resolvedAppName,
@@ -644,19 +644,12 @@ function configureAndroidResources() {
         : null;
 
     if (keystoreFileName && !gradle.includes('signingConfigs')) {
-      const escapeGroovySingleQuote = (val) => String(val || '').replace(/\\/g, '\\\\').replace(/'/g, "\\'");
-      const storePassword = escapeGroovySingleQuote(process.env.ANDROID_KEYSTORE_PASSWORD);
-      const keyAlias = escapeGroovySingleQuote(process.env.ANDROID_KEY_ALIAS);
-      const keyPassword = escapeGroovySingleQuote(
-        process.env.ANDROID_KEY_PASSWORD || process.env.ANDROID_KEYSTORE_PASSWORD
-      );
-
       const signingBlock = `    signingConfigs {
         release {
             storeFile file('${keystoreFileName}')
-            storePassword '${storePassword}'
-            keyAlias '${keyAlias}'
-            keyPassword '${keyPassword}'
+            storePassword System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: ''
+            keyAlias System.getenv('ANDROID_KEY_ALIAS') ?: ''
+            keyPassword System.getenv('ANDROID_KEY_PASSWORD') ?: (System.getenv('ANDROID_KEYSTORE_PASSWORD') ?: '')
             enableV1Signing true
             enableV2Signing true
         }
