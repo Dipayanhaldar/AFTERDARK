@@ -72,6 +72,15 @@ export const initGoogleAuthListener = (onAuthSuccess, onAuthFailure) => {
 
 export const getGoogleAccessTokenInMemory = () => cachedGoogleAccessToken;
 
+export function hasPendingGoogleRedirectSignIn() {
+  if (typeof window === 'undefined') return false;
+  try {
+    return Boolean(window.sessionStorage.getItem(PENDING_REDIRECT_PRIVACY_KEY));
+  } catch {
+    return false;
+  }
+}
+
 async function resolveBridgeHostOrigin(apiFn = resilientApiRequest) {
   const envObj = (typeof import.meta !== 'undefined' && import.meta.env) || {};
   let serverBridgeOrigin = '';
@@ -201,7 +210,14 @@ export async function consumeGoogleRedirectSignIn(apiFn = resilientApiRequest) {
   if (!activeAuth) return null;
   try {
     const result = await getRedirectResult(activeAuth);
-    if (!result?.user) return null;
+    if (!result?.user) {
+      try {
+        sessionStorage.removeItem(PENDING_REDIRECT_PRIVACY_KEY);
+      } catch {
+        // ignore unavailable session storage
+      }
+      return null;
+    }
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedGoogleAccessToken = credential?.accessToken || 'firebase-verified';
     const fbUser = result.user;
@@ -235,8 +251,11 @@ export async function consumeGoogleRedirectSignIn(apiFn = resilientApiRequest) {
       sessionToken: backendSession.sessionToken,
       user: backendSession.user
     };
-  } catch {
-    return null;
+  } catch (err) {
+    return {
+      ok: false,
+      error: err?.message || 'Google Sign-In redirect could not complete. Please try again.'
+    };
   }
 }
 
