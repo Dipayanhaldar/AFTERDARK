@@ -671,7 +671,12 @@ export function GuestApp({ onSwitchToHost = null } = {}) {
     let active = true;
     consumeGoogleRedirectSignIn(resilientApiRequest)
       .then((res) => {
-        if (!active || !res?.ok || !res?.user) return;
+        if (!active) return;
+        if (res?.error) {
+          setError(res.error);
+          return;
+        }
+        if (!res?.ok || !res?.user) return;
         const safeHandle =
           res.user.groupAlias || res.user.maskedEmail || 'Google Privacy Shield';
         setGuestName((prev) => res.user.displayName || prev);

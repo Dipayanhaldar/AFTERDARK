@@ -44,7 +44,12 @@ import {
   subscribeChannelLiveEvents,
   subscribeToCoupleSync
 } from './couple-sync';
-import { signInWithGoogleAccount, signOutGoogleAccount } from './google-auth';
+import {
+  consumeGoogleRedirectSignIn,
+  hasPendingGoogleRedirectSignIn,
+  signInWithGoogleAccount,
+  signOutGoogleAccount
+} from './google-auth';
 import { syncRoomToFirestore, revokeRoomInFirestore } from './firebase';
 import { getAdaptivePollIntervalMs } from './traffic-control';
 import { GuestApp } from './GuestApp';
@@ -369,6 +374,49 @@ function App() {
   const seenByPartnerIdsRef = useRef(new Set());
   const lastAnalyzedCountRef = useRef(0);
   const ecdhPublishedConnRef = useRef('');
+
+  useEffect(() => {
+    if (!hasPendingGoogleRedirectSignIn()) return undefined;
+    let active = true;
+    setGoogleBusy(true);
+    consumeGoogleRedirectSignIn(resilientApiRequest)
+      .then((result) => {
+        if (!active) return;
+        if (!result?.ok || !result.sessionToken || !result.user) {
+          if (result?.error) setErrorMessage(result.error);
+          return;
+        }
+        isolateCreatorCacheForUser(result.user);
+        resetAccountWorkspaceState();
+        localStorage.setItem(SESSION_KEY, result.sessionToken);
+        try {
+          localStorage.setItem(USER_CACHE_KEY, JSON.stringify(result.user));
+        } catch {
+          // ignore
+        }
+        setUser(result.user);
+        setToken(result.sessionToken);
+        setGeneratorForm((prev) => ({
+          ...prev,
+          creatorCustomName: result.user.displayName || prev.creatorCustomName || ''
+        }));
+        setTab('invite');
+        setStatusMessage(
+          `✅ Signed in with Google as ${result.user.displayName} (${result.user.email})! Generate or share your 1-on-1 Couple QR ♥`
+        );
+      })
+      .catch((error) => {
+        if (active) {
+          setErrorMessage(error?.message || 'Google Sign-In redirect could not complete.');
+        }
+      })
+      .finally(() => {
+        if (active) setGoogleBusy(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (!activeConnection) return undefined;
