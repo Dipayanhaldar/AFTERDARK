@@ -1,6 +1,8 @@
 name: Regenerate root npm lockfile
 on:
   workflow_dispatch:
+  push:
+    branches: [fix/afterdark-deployment-qa]
 permissions:
   contents: write
 jobs:
