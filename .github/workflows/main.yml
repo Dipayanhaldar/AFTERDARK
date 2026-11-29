@@ -12,7 +12,6 @@ permissions:
 
 concurrency:
   group: afterdark-main-${{ github.ref }}
-  # Cancel superseded PR runs, but never interrupt an active main production deploy
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -28,16 +27,31 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+          cache: npm
 
-      - name: Install dependencies
+      - name: Install dependencies (manifest and lockfile must stay in sync)
+        run: npm ci --no-audit --no-fund
+
+      - name: Validate package manifest and lockfile metadata
         run: |
-          if [ -f package-lock.json ]; then
-            npm ci --no-audit --no-fund
-          else
-            npm install --no-audit --no-fund
-          fi
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
+            const lock = JSON.parse(fs.readFileSync("package-lock.json", "utf8"));
+            const root = lock.packages?.[""];
+            if (!root) throw new Error("package-lock.json is missing the root package entry");
+            if (pkg.name !== lock.name || pkg.name !== root.name) throw new Error("Package name mismatch between package.json and package-lock.json");
+            if (pkg.version !== lock.version || pkg.version !== root.version) throw new Error("Package version mismatch between package.json and package-lock.json");
+            for (const [name, range] of Object.entries(pkg.dependencies || {})) {
+              if (root.dependencies?.[name] !== range) throw new Error("Dependency mismatch in lockfile: " + name);
+            }
+            for (const [name, range] of Object.entries(pkg.devDependencies || {})) {
+              if (root.devDependencies?.[name] !== range) throw new Error("Dev dependency mismatch in lockfile: " + name);
+            }
+            console.log("Root package manifest and lockfile metadata match.");
+          '
 
-      - name: Validate vercel.json single-deployment routing
+      - name: Validate Vercel single-deployment routing
         run: |
           node -e '
             const fs = require("node:fs");
@@ -47,9 +61,7 @@ jobs:
             const hasApi = rewrites.some(r => r.source === "/api/(.*)" && r.destination === "/api/[...route]");
             const hasGuest = rewrites.some(r => r.source === "/guest" && r.destination === "/guest.html");
             const hasInvite = rewrites.some(r => r.source === "/invite/(.*)" && r.destination === "/guest.html");
-            if (!hasApi || !hasGuest || !hasInvite) {
-              throw new Error("vercel.json missing required /api, /guest, or /invite rewrites");
-            }
+            if (!hasApi || !hasGuest || !hasInvite) throw new Error("vercel.json missing required /api, /guest, or /invite rewrites");
             console.log("vercel.json verified:", { outputDirectory: cfg.outputDirectory, rewrites: rewrites.length });
           '
 
@@ -81,7 +93,7 @@ jobs:
             echo "::error::Backend secret identifier found in client dist/ bundle!"
             exit 1
           fi
-          echo "Verified dist/index.html, dist/guest.html, guest-site/dist/index.html, and zero server secret leakage."
+          echo "Verified host bundle, guest bundle, and zero server secret leakage."
 
   deploy-production:
     name: Deploy to Vercel Production
@@ -109,15 +121,14 @@ jobs:
               missing_vars="${missing_vars} ${var_name}"
             fi
           done
-
           if [ "$set_count" -eq 3 ]; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
             echo "All Vercel deployment secrets are configured."
           elif [ "$set_count" -eq 0 ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
             echo "ready=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping Vercel CLI deploy because VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID secrets are not set (Vercel Git integration will deploy automatically if connected, or add all 3 secrets in GitHub Settings -> Secrets -> Actions)."
+            echo "::notice::Skipping Vercel CLI deploy because VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID are not set. Use a connected Vercel Git integration or configure all 3 repository secrets."
           else
-            echo "::error::Incomplete Vercel deployment secrets. Missing:${missing_vars}. Configure VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID in GitHub Repository -> Settings -> Secrets and variables -> Actions."
+            echo "::error::Incomplete Vercel deployment secrets. Missing:${missing_vars}. Configure VERCEL_TOKEN, VERCEL_ORG_ID, and VERCEL_PROJECT_ID in GitHub Actions secrets."
             exit 1
           fi
 
@@ -155,11 +166,11 @@ jobs:
         run: |
           DEPLOY_URL=$(vercel deploy --prebuilt --prod --token="$VERCEL_TOKEN" | tail -n 1 | tr -d '\r[:space:]')
           if [[ ! "$DEPLOY_URL" =~ ^https:// ]]; then
-            echo "::error::Unexpected Vercel deploy output: ${DEPLOY_URL}"
+            echo "::error::Unexpected Vercel deploy output."
             exit 1
           fi
-          echo "url=${DEPLOY_URL}" >> "$GITHUB_OUTPUT"
-          echo "Deployed to: ${DEPLOY_URL}"
+          echo "url=$DEPLOY_URL" >> "$GITHUB_OUTPUT"
+          echo "Deployed to: $DEPLOY_URL"
 
       - name: Post-deploy production health & guest portal smoke check
         if: steps.vercel_secrets.outputs.ready == 'true'
@@ -167,48 +178,31 @@ jobs:
           DEPLOY_URL: ${{ steps.deploy.outputs.url }}
           VERCEL_PROTECTION_BYPASS: ${{ secrets.VERCEL_PROTECTION_BYPASS }}
         run: |
-          node -e '
-            const deployUrl = process.env.DEPLOY_URL;
-            const bypass = process.env.VERCEL_PROTECTION_BYPASS || "";
-            const headers = { "User-Agent": "AFTERDARK-CI-HealthCheck/1.0" };
-            if (bypass) headers["x-vercel-protection-bypass"] = bypass;
-
-            async function verifyHealth() {
-              let lastErr = null;
-              for (let attempt = 1; attempt <= 5; attempt++) {
-                try {
-                  const res = await fetch(`${deployUrl}/api/health`, { headers });
-                  const text = await res.text();
-                  let data = null;
-                  try { data = JSON.parse(text); } catch {}
-                  if (res.status === 200 && data?.ok === true && data?.storage === "mongodb") {
-                    console.log("Health check passed:", { status: res.status, storage: data.storage, version: data.version });
-                    return data;
-                  }
-                  lastErr = new Error(`Attempt ${attempt}: HTTP ${res.status} — ${text.slice(0, 300)}`);
-                } catch (err) {
-                  lastErr = err;
-                }
-                await new Promise(r => setTimeout(r, 3000));
-              }
-              throw lastErr || new Error("Health check failed");
-            }
-
-            (async () => {
-              const health = await verifyHealth();
-              const guestRes = await fetch(`${deployUrl}/guest`, { headers });
-              if (guestRes.status !== 200) {
-                throw new Error(`Guest portal /guest returned HTTP ${guestRes.status}`);
-              }
-              console.log("Guest portal smoke check passed: HTTP 200");
-            })().catch(err => {
-              console.error("Production smoke check failed:", err.message);
-              process.exit(1);
-            });
-          '
+          node --input-type=module <<'NODE'
+          const deployUrl = process.env.DEPLOY_URL;
+          const bypass = process.env.VERCEL_PROTECTION_BYPASS || "";
+          const headers = { "User-Agent": "AFTERDARK-CI-HealthCheck/1.0" };
+          if (bypass) headers["x-vercel-protection-bypass"] = bypass;
+          async function fetchChecked(path) {
+            const response = await fetch(new URL(path, deployUrl), { headers });
+            const body = await response.text();
+            let json = null;
+            try { json = JSON.parse(body); } catch {}
+            return { response, body, json };
+          }
+          const health = await fetchChecked("/api/health");
+          if (health.response.status !== 200 || health.json?.ok !== true || health.json?.storage !== "mongodb") {
+            throw new Error("API health check failed (" + health.response.status + "): " + String(health.json?.error || health.body).slice(0, 300));
+          }
+          const guest = await fetchChecked("/guest");
+          if (guest.response.status !== 200 || !guest.body.toLowerCase().includes("<html")) {
+            throw new Error("Guest portal smoke check failed (" + guest.response.status + ").");
+          }
+          console.log("Production smoke checks passed: API health + MongoDB + guest HTML.");
+          NODE
           {
             echo "### AFTERDARK Vercel Production Deployment"
             echo "- **Deployment URL:** ${{ steps.deploy.outputs.url }}"
-            echo "- **Health Endpoint:** \`/api/health\` verified (\`ok: true\`, \`storage: mongodb\`)"
-            echo "- **Guest Portal:** \`/guest\` verified (HTTP 200)"
+            echo "- **Health Endpoint:** `/api/health` verified (`ok: true`, `storage: mongodb`)"
+            echo "- **Guest Portal:** `/guest` verified (HTTP 200 and HTML)"
           } >> "$GITHUB_STEP_SUMMARY"
