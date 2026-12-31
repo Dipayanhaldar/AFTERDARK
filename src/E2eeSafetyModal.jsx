@@ -102,7 +102,7 @@ export function E2eeSafetyModal({
         </div>
 
         <p className="ad-muted" style={{ marginBottom: 16, fontSize: '0.9rem' }}>
-          Your chats stay private between your two devices and can&apos;t be read by anyone else.
+          Messages are encrypted on your device before transmission. Check the room security status below before relying on device-key protection.
         </p>
 
         <div className="ad-safety-number-card">
@@ -110,8 +110,8 @@ export function E2eeSafetyModal({
           <div className="ad-safety-digits">{safety?.safetyNumber || 'Loading...'}</div>
           <p className="ad-muted" style={{ fontSize: '0.8rem', margin: '8px 0 0' }}>
             {bothPaired
-              ? 'Both phones are paired. If this number matches on your partner’s screen, you are completely private.'
-              : 'Private lock is active with your shared 6-digit invite code.'}
+              ? 'Both device public keys are present. Compare this code with your partner over a separate trusted channel.'
+              : 'Device-key exchange is not confirmed in this session. The room is using OTP compatibility mode; do not treat this code as verified device identity.'}
           </p>
         </div>
 
