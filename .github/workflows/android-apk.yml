@@ -15,6 +15,19 @@ on:
       - "manifest.webmanifest"
       - "scripts/configure-android-apk.mjs"
       - ".github/workflows/android-apk.yml"
+  pull_request:
+    branches: [main]
+    # Validate Android packaging on PRs without publishing a release or calling store webhooks.
+    paths:
+      - "package.json"
+      - "src/**"
+      - "public/**"
+      - "capacitor.config.json"
+      - "icon-192.svg"
+      - "icon-512.svg"
+      - "manifest.webmanifest"
+      - "scripts/configure-android-apk.mjs"
+      - ".github/workflows/android-apk.yml"
 
 concurrency:
   group: afterdark-android-apk
@@ -234,7 +247,7 @@ jobs:
           if-no-files-found: error
           retention-days: 30
       - name: Publish Semantic GitHub Release for Uptodown Auto-Sync & Direct APK Downloads
-        if: env.HAS_PRODUCTION_KEYSTORE == '1'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && env.HAS_PRODUCTION_KEYSTORE == '1'
         continue-on-error: true
         uses: softprops/action-gh-release@v2
         with:
@@ -272,7 +285,7 @@ jobs:
             feature-graphic-1024x500.png
           make_latest: true
       - name: Notify Uptodown Auto-Sync Webhook (if configured)
-        if: always()
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           UPTODOWN_WEBHOOK_URL: ${{ secrets.UPTODOWN_WEBHOOK_URL }}
         run: |
