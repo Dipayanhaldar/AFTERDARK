@@ -1592,8 +1592,11 @@ export default async function handler(req, res) {
 
       let user = await db.collection('users').findOne({ email });
 
-      // Idempotent Reviewer Account Provisioning for PhonePe Indus Appstore Review
-      if (!user && email === 'reviewer@afterdark.app' && password === 'IndusReview2026!') {
+      // Optional store-review account provisioning. Credentials must be configured
+      // as server-side environment variables; never hardcode reviewer passwords.
+      const reviewerEmail = String(process.env.AFTERDARK_REVIEWER_EMAIL || '').trim().toLowerCase();
+      const reviewerPassword = String(process.env.AFTERDARK_REVIEWER_PASSWORD || '');
+      if (!user && reviewerEmail && reviewerPassword && email === reviewerEmail && password === reviewerPassword) {
         const salt = randomBytes(16).toString('hex');
         const derived = (await scrypt(password, salt, 64)).toString('hex');
         const created = await db.collection('users').insertOne({
